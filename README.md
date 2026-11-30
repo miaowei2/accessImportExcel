@@ -129,7 +129,7 @@ DoCmd.OpenForm "frmExcelImport", , , , , , "客户"        ' 预设并锁定目�
 **分组与校验规则：**
 
 - 单据键（可多列）相同的行合并为一张单据；未勾选单据键时，按全部主表列的值分组。没有“主表键”标记时，若主表某个唯一索引（如单据号）的字段都已映射，会自动勾选为单据键。
-- 同一单据各行的主表列必须一致，否则报“与同一单据第 N 行的主表值不一致”。
+- 一次可导入多张单据。同一单据的主表值取该单据第一行，后续行的主表列不再比较，值不同也不会报错。
 - 单据键为空、或主表中已存在相同单据键的记录，整张单据报错，防止重复导入。
 - 主表唯一索引在写入前预检：文件中不同单据的索引值重复，或与主表已有记录重复时，按单据报错，而不是整批回滚。
 - 任一行校验失败时，**整张单据**都不导入（其他行记“同一单据的其他行有错误”），不会出现半张单据。
@@ -358,7 +358,7 @@ Without a template, keep header row 1: columns are matched against the master ta
 **Grouping and validation:**
 
 - Rows with the same document key (one or more columns) form one document; without a key, rows are grouped by all master columns. Without a "Master key" marker, a master unique index (e.g. the order number) whose fields are all mapped is ticked as the document key automatically.
-- All lines of a document must have identical master values; otherwise "differs from the master value in row N" is reported.
+- Multiple documents can be imported at once. Master values come from the first row of each document; master columns on later rows are not compared.
 - An empty key, or a key that already exists in the master table, rejects the document, preventing duplicate imports.
 - Master unique indexes are checked before writing: documents that share an index value within the file, or collide with existing master records, are rejected per document instead of rolling back the whole batch.
 - If any line fails validation, the **whole document** is rejected (the other lines are logged as "another row of the same document has errors"); partial documents are never written.

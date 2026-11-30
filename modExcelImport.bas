@@ -1521,7 +1521,7 @@ Private Sub EI_RejectGroup(ByVal objConnection As Object, ByVal lngBatchID As Lo
     objBadGroups(varGroupKey) = True
 End Sub
 
-' Document-level checks: consistent master values, empty keys, existing documents.
+' Document-level checks: empty keys, existing documents, unique indexes.
 ' A document with any invalid row is rejected as a whole.
 Private Sub EI_ValidateDocuments(ByVal objConnection As Object, ByVal lngBatchID As Long, ByRef udtColumns() As typImportColumn, ByVal objLookupConnection As Object, ByVal strMasterSource As String, ByVal blnSqlServer As Boolean, ByVal objUniqueKeys As Object)
     On Error GoTo Failed
@@ -1578,17 +1578,8 @@ Private Sub EI_ValidateDocuments(ByVal objConnection As Object, ByVal lngBatchID
             End If
             objErrorRows(lngExcelRow) = True
         ElseIf Not objFirstRows.Exists(strGroupKeys(lngRowIndex)) Then
+            ' The first row of each document supplies the master values; later rows only add details.
             objFirstRows.Add strGroupKeys(lngRowIndex), lngRowIndex
-        Else
-            lngFirstRow = objFirstRows(strGroupKeys(lngRowIndex))
-            For lngColumnIndex = 1 To UBound(udtColumns)
-                If udtColumns(lngColumnIndex).strRole = "MASTER" Then
-                    If StrComp(EI_TrimText(varStageRows(lngColumnIndex, lngRowIndex)), EI_TrimText(varStageRows(lngColumnIndex, lngFirstRow)), vbBinaryCompare) <> 0 Then
-                        EI_LogError objConnection, lngBatchID, lngExcelRow, udtColumns(lngColumnIndex).strFieldName, varStageRows(lngColumnIndex, lngRowIndex), EI_Format(EI_Text("Differs from the master value in row {0} of the same document.", "与同一单据第 {0} 行的主表值不一致。"), varStageRows(0, lngFirstRow))
-                        objErrorRows(lngExcelRow) = True
-                    End If
-                End If
-            Next
         End If
         If objErrorRows.Exists(lngExcelRow) Then objBadGroups(strGroupKeys(lngRowIndex)) = True
     Next
