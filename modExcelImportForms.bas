@@ -226,10 +226,13 @@ Private Function EI_AccessType(ByRef udtColumn As typImportColumn) As String
     End Select
 End Function
 
-Public Sub EI_CreateServerStage(ByVal objConnection As Object, ByRef udtColumns() As typImportColumn)
+Public Sub EI_CreateServerStage(ByVal objConnection As Object, ByRef udtColumns() As typImportColumn, Optional ByVal blnDocuments As Boolean = False)
     Dim strCreateTableSql As String
     Dim lngColumnIndex As Long
+    ' Pooled ADO connections can keep a temp table from an earlier import.
+    EI_Execute objConnection, "IF OBJECT_ID('tempdb..#EI_Stage') IS NOT NULL DROP TABLE #EI_Stage"
     strCreateTableSql = "CREATE TABLE #EI_Stage (EI_Row int NOT NULL PRIMARY KEY"
+    If blnDocuments Then strCreateTableSql = strCreateTableSql & ",EI_Doc int NOT NULL"
     For lngColumnIndex = 1 To UBound(udtColumns)
         strCreateTableSql = strCreateTableSql & ",T" & lngColumnIndex & " " & udtColumns(lngColumnIndex).strSqlType & " NULL"
     Next

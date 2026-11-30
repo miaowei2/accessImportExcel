@@ -112,9 +112,9 @@ DoCmd.OpenForm "frmExcelImport", , , , , , "客户"        ' 预设并锁定目�
 
 **表结构要求：**
 
-- 主表必须有**自动编号主键**（如 `OrderID`）。
-- 子表需有一个**长整型**字段保存主表 ID（如 `OrderID`）；同名字段会被自动选为关联字段。
-- 主表、子表均须是 Access 本地表或 Access 后端链接表（主子表模式暂不支持 SQL Server）。
+- 主表必须有**自动编号主键**（如 `OrderID`）；SQL Server 主表为 `int` / `bigint` **IDENTITY** 列。
+- 子表需有一个**长整型**（SQL Server 为 `int` / `bigint`）字段保存主表 ID（如 `OrderID`）；同名字段会被自动选为关联字段。
+- 主表、子表须同为 Access 表（本地或 Access 后端链接表），或同为**同一个 SQL Server 数据库**中的 ODBC 链接表；不支持混合后端。SQL Server 需 2008 及以上版本。
 
 **操作步骤：**
 
@@ -132,7 +132,7 @@ DoCmd.OpenForm "frmExcelImport", , , , , , "客户"        ' 预设并锁定目�
 - 同一单据各行的主表列必须一致，否则报“与同一单据第 N 行的主表值不一致”。
 - 单据键为空、或主表中已存在相同单据键的记录，整张单据报错，防止重复导入。
 - 任一行校验失败时，**整张单据**都不导入（其他行记“同一单据的其他行有错误”），不会出现半张单据。
-- 主表与子表在同一个事务中写入：主表逐张单据插入以取得自动编号，子表通过类型化暂存表一条 `INSERT INTO … SELECT` 批量追加；任何约束错误整批回滚。
+- 主表与子表在同一个事务中写入：Access 目标中主表逐张单据插入以取得自动编号，子表通过类型化暂存表一条 `INSERT INTO … SELECT` 批量追加；SQL Server 目标通过 ADO 把数据分批上传到 `#EI_Stage`，再在服务器端用 `MERGE … OUTPUT` 一次插入全部主表并取得 IDENTITY，随后批量插入子表。任何约束错误整批回滚。
 
 ### 中英文切换
 
@@ -206,7 +206,7 @@ EI_SetSqlServerConnection "客户", "Provider=MSOLEDBSQL;Data Source=YOUR_SERVER
 
 ### 限制
 
-- 支持本地 Access 表、Access 后端链接表和 SQL Server ODBC 链接的用户表；不支持其他 ODBC 数据库、SQL Server 视图、跨库 / 四段表名及 Excel 等异构链接目标。主子表模式只支持 Access 表。
+- 支持本地 Access 表、Access 后端链接表和 SQL Server ODBC 链接的用户表；不支持其他 ODBC 数据库、SQL Server 视图、跨库 / 四段表名及 Excel 等异构链接目标。主子表模式要求主表和子表位于同一后端（同为 Access，或同一 SQL Server 数据库）。
 - 一次最多映射 254 列。
 - 多人使用时每人需要独立的前端文件，不要共用同一前端中的映射 / 暂存表。
 - 大批量导入会增长 Access 文件，请预留磁盘空间，必要时压缩修复。
@@ -340,9 +340,9 @@ The result is 2 master rows and 3 detail rows; the detail link field receives th
 
 **Table requirements:**
 
-- The master table must have an **AutoNumber primary key** (e.g. `OrderID`).
-- The detail table needs a **Long Integer** field for the master ID (e.g. `OrderID`); a field with the same name is selected automatically.
-- Both tables must be local Access tables or linked Access back-end tables (SQL Server is not supported in this mode yet).
+- The master table must have an **AutoNumber primary key** (e.g. `OrderID`); for SQL Server, an `int` / `bigint` **IDENTITY** column.
+- The detail table needs a **Long Integer** (SQL Server: `int` / `bigint`) field for the master ID (e.g. `OrderID`); a field with the same name is selected automatically.
+- Both tables must be Access tables (local or linked Access back-end), or ODBC-linked tables in the **same SQL Server database**; mixed back ends are not supported. SQL Server 2008 or later is required.
 
 **Steps:**
 
@@ -360,7 +360,7 @@ Without a template, keep header row 1: columns are matched against the master ta
 - All lines of a document must have identical master values; otherwise "differs from the master value in row N" is reported.
 - An empty key, or a key that already exists in the master table, rejects the document, preventing duplicate imports.
 - If any line fails validation, the **whole document** is rejected (the other lines are logged as "another row of the same document has errors"); partial documents are never written.
-- Master and detail rows are written in one transaction: master rows are inserted per document to obtain the AutoNumber, then detail rows are appended by one `INSERT INTO … SELECT` from a typed staging table. Any constraint error rolls back the whole batch.
+- Master and detail rows are written in one transaction. For Access targets, master rows are inserted per document to obtain the AutoNumber, then detail rows are appended by one `INSERT INTO … SELECT` from a typed staging table. For SQL Server targets, data is uploaded through ADO into `#EI_Stage` in batches, then the server inserts all master rows with `MERGE … OUTPUT` to capture the IDENTITY values and appends the detail rows in bulk. Any constraint error rolls back the whole batch.
 
 ### Language switch
 
@@ -434,7 +434,7 @@ The connection string is kept only in memory for the current VBA session and is 
 
 ### Limitations
 
-- Supported targets: local Access tables, linked Access back-end tables, and SQL Server user tables linked through ODBC. Other ODBC databases, SQL Server views, cross-database / four-part names, and heterogeneous links such as Excel are not supported. Master-detail mode supports Access tables only.
+- Supported targets: local Access tables, linked Access back-end tables, and SQL Server user tables linked through ODBC. Other ODBC databases, SQL Server views, cross-database / four-part names, and heterogeneous links such as Excel are not supported. In master-detail mode both tables must use the same back end (both Access, or the same SQL Server database).
 - At most 254 columns can be mapped per import.
 - Each user needs a separate front-end file; do not share the mapping / staging tables of one front end.
 - Large imports grow the Access file; reserve disk space and compact & repair when needed.

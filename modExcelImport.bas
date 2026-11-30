@@ -316,6 +316,7 @@ Private Function EI_TargetMetadata(ByVal tdfTargetTable As DAO.TableDef, ByRef o
             objFieldInfo.Add "Default", Len(Nz(fldField.DefaultValue, "")) > 0
             objFieldInfo.Add "Writable", (fldField.Attributes And dbAutoIncrField) = 0 And Len(EI_Property(fldField, "Expression")) = 0
             objFieldInfo.Add "Supported", EI_Supported(fldField)
+            objFieldInfo.Add "Identity", (fldField.Attributes And dbAutoIncrField) <> 0
             objFieldInfo.Add "SqlType", ""
             objFieldMetadata.Add fldField.Name, objFieldInfo
         Next
@@ -394,6 +395,7 @@ Private Function EI_TargetMetadata(ByVal tdfTargetTable As DAO.TableDef, ByRef o
         objFieldInfo.Add "Default", CLng(rstData!default_object_id) <> 0
         objFieldInfo.Add "Writable", Not CBool(rstData!is_identity) And Not CBool(rstData!is_computed) And Nz(rstData!GeneratedType, 0) = 0 And strDataType <> "timestamp" And strDataType <> "rowversion"
         objFieldInfo.Add "Supported", lngFieldType <> 0 And CBool(objFieldInfo("Writable"))
+        objFieldInfo.Add "Identity", CBool(rstData!is_identity)
         objFieldInfo.Add "SqlType", strSqlType
         objFieldMetadata.Add CStr(rstData!name), objFieldInfo
         rstData.MoveNext
@@ -633,28 +635,45 @@ Private Function EI_RowHasMarkers(ByVal objWorksheet As Object, ByVal lngRow As 
     Next
 End Function
 
-Private Sub EI_RequireAccessTable(ByVal tdfTable As DAO.TableDef)
-    If (tdfTable.Attributes And dbAttachedODBC) <> 0 Or (Len(tdfTable.Connect) > 0 And Left$(tdfTable.Connect, 10) <> ";DATABASE=") Then
-        Err.Raise vbObjectError + 2150, , EI_Text("Master-detail import currently supports only local Access tables and linked Access back-end tables: ", "主子表导入目前只支持 Access 本地表及 Access 后端链接表：") & tdfTable.Name
+' Both tables must share one transaction: both Access, or the same SQL Server database.
+Private Sub EI_RequireSameBackEnd(ByVal blnMasterSqlServer As Boolean, ByVal blnDetailSqlServer As Boolean, ByVal objMasterConnection As Object, ByVal objDetailConnection As Object)
+    If blnMasterSqlServer = blnDetailSqlServer Then
+        If Not blnMasterSqlServer Then Exit Sub
+        If StrComp(EI_ServerDatabase(objMasterConnection), EI_ServerDatabase(objDetailConnection), vbTextCompare) = 0 Then Exit Sub
     End If
+    Err.Raise vbObjectError + 2150, , EI_Text("The master and detail tables must both be Access tables, or both be in the same SQL Server database.", "主表和子表必须同为 Access 表，或位于同一个 SQL Server 数据库。")
 End Sub
 
-Private Function EI_AutoNumberField(ByVal tdfTable As DAO.TableDef) As String
-    Dim fldField As DAO.Field
-    For Each fldField In tdfTable.Fields
-        If (fldField.Attributes And dbAutoIncrField) <> 0 Then
-            EI_AutoNumberField = fldField.Name
-            Exit Function
-        End If
-    Next
-    Err.Raise vbObjectError + 2151, , EI_Text("The master table must have an AutoNumber primary key: ", "主表必须使用自动编号主键：") & tdfTable.Name
+Private Function EI_ServerDatabase(ByVal objConnection As Object) As String
+    Dim rstData As Object
+    Set rstData = objConnection.Execute("SELECT CAST(SERVERPROPERTY('ServerName') AS nvarchar(256)) AS ServerName, DB_NAME() AS DatabaseName")
+    EI_ServerDatabase = Nz(rstData!ServerName, "") & "|" & Nz(rstData!DatabaseName, "")
+    rstData.Close
 End Function
 
-' Lists Long Integer fields of the detail table that can hold the master AutoNumber.
-Private Sub EI_FillLinkFields(ByVal frmImport As Access.Form, ByVal dbsDatabase As DAO.Database)
-    Dim tdfMasterTable As DAO.TableDef
-    Dim tdfDetailTable As DAO.TableDef
-    Dim fldField As DAO.Field
+Private Function EI_IsLinkField(ByVal objFieldInfo As Object) As Boolean
+    If CBool(objFieldInfo("Supported")) Then
+        EI_IsLinkField = (CLng(objFieldInfo("FieldType")) = dbLong Or CLng(objFieldInfo("FieldType")) = 16)
+    End If
+End Function
+
+' Access AutoNumber or SQL Server int/bigint IDENTITY.
+Private Function EI_AutoNumberField(ByVal objMetadata As Object, ByVal strTableName As String) As String
+    Dim varFieldKey As Variant
+    For Each varFieldKey In objMetadata.Keys
+        If CBool(objMetadata(varFieldKey)("Identity")) Then
+            If CLng(objMetadata(varFieldKey)("FieldType")) = dbLong Or CLng(objMetadata(varFieldKey)("FieldType")) = 16 Then
+                EI_AutoNumberField = CStr(varFieldKey)
+                Exit Function
+            End If
+        End If
+    Next
+    Err.Raise vbObjectError + 2151, , EI_Text("The master table must have an AutoNumber (SQL Server: int/bigint IDENTITY) primary key: ", "主表必须使用自动编号（SQL Server 为 int/bigint IDENTITY）主键：") & strTableName
+End Function
+
+' Lists integer fields of the detail table that can hold the master AutoNumber.
+Private Sub EI_FillLinkFields(ByVal frmImport As Access.Form, ByVal objMasterMetadata As Object, ByVal objDetailMetadata As Object)
+    Dim varFieldKey As Variant
     Dim strMasterKeyField As String
     Dim strCurrentLink As String
     Dim strDefaultLink As String
@@ -662,22 +681,18 @@ Private Sub EI_FillLinkFields(ByVal frmImport As Access.Form, ByVal dbsDatabase 
     If StrComp(CStr(frmImport!cboTableName), CStr(frmImport!cboDetailTable), vbTextCompare) = 0 Then
         Err.Raise vbObjectError + 2152, , EI_Text("The master table and the detail table must be different.", "主表和子表不能是同一张表。")
     End If
-    Set tdfMasterTable = dbsDatabase.TableDefs(CStr(frmImport!cboTableName))
-    Set tdfDetailTable = dbsDatabase.TableDefs(CStr(frmImport!cboDetailTable))
-    EI_RequireAccessTable tdfMasterTable
-    EI_RequireAccessTable tdfDetailTable
-    strMasterKeyField = EI_AutoNumberField(tdfMasterTable)
+    strMasterKeyField = EI_AutoNumberField(objMasterMetadata, CStr(frmImport!cboTableName))
     strCurrentLink = CStr(Nz(frmImport!cboLinkField, ""))
     frmImport!cboLinkField.RowSource = ""
-    For Each fldField In tdfDetailTable.Fields
-        If fldField.Type = dbLong And (fldField.Attributes And dbAutoIncrField) = 0 Then
-            frmImport!cboLinkField.AddItem EI_ListItem(fldField.Name)
-            If StrComp(fldField.Name, strCurrentLink, vbTextCompare) = 0 Then blnCurrentFound = True
-            If StrComp(fldField.Name, strMasterKeyField, vbTextCompare) = 0 Then strDefaultLink = fldField.Name
+    For Each varFieldKey In objDetailMetadata.Keys
+        If EI_IsLinkField(objDetailMetadata(varFieldKey)) Then
+            frmImport!cboLinkField.AddItem EI_ListItem(CStr(varFieldKey))
+            If StrComp(CStr(varFieldKey), strCurrentLink, vbTextCompare) = 0 Then blnCurrentFound = True
+            If StrComp(CStr(varFieldKey), strMasterKeyField, vbTextCompare) = 0 Then strDefaultLink = CStr(varFieldKey)
         End If
     Next
     If frmImport!cboLinkField.ListCount = 0 Then
-        Err.Raise vbObjectError + 2153, , EI_Text("The detail table has no Long Integer field that can store the master AutoNumber.", "子表中没有可保存主表自动编号的长整型字段。")
+        Err.Raise vbObjectError + 2153, , EI_Text("The detail table has no integer field (Long / int / bigint) that can store the master AutoNumber.", "子表中没有可保存主表自动编号的整型字段（长整型 / int / bigint）。")
     End If
     If blnCurrentFound Then
         frmImport!cboLinkField = strCurrentLink
@@ -740,6 +755,7 @@ Public Function EI_Map() As Boolean
     Dim lngLastColumn As Long
     Dim lngColumnIndex As Long
     Dim blnSqlServer As Boolean
+    Dim blnDetailSqlServer As Boolean
     Dim blnHasMarkers As Boolean
     Dim blnInTransaction As Boolean
     Dim strMessage As String
@@ -750,22 +766,25 @@ Public Function EI_Map() As Boolean
     Set dbsDatabase = CurrentDb
     mblnDetailMode = Len(Nz(frmImport!cboDetailTable, "")) > 0
     frmMap!chkKey.ColumnHidden = Not mblnDetailMode
-    If mblnDetailMode Then
-        If Len(Nz(frmImport!cboTableName, "")) > 0 Then EI_FillLinkFields frmImport, dbsDatabase
-        strMasterPrefix = strMASTER_PREFIX
-    Else
+    If Not mblnDetailMode Then
         frmImport!cboLinkField = Null
         frmImport!cboLinkField.RowSource = ""
+        If mobjWorkbook Is Nothing Then Exit Function
     End If
-    If mobjWorkbook Is Nothing Then Exit Function
-    If Len(Nz(frmImport!cboTableName, "")) = 0 Or Len(Nz(frmImport!cboSheetName, "")) = 0 Then Exit Function
+    If Len(Nz(frmImport!cboTableName, "")) = 0 Then Exit Function
     Set tdfTargetTable = dbsDatabase.TableDefs(CStr(frmImport!cboTableName))
     Set objTargetMetadata = EI_TargetMetadata(tdfTargetTable, objTargetConnection, blnSqlServer)
     If mblnDetailMode Then
+        strMasterPrefix = strMASTER_PREFIX
         Set tdfDetailTable = dbsDatabase.TableDefs(CStr(frmImport!cboDetailTable))
-        Set objDetailMetadata = EI_TargetMetadata(tdfDetailTable, objDetailConnection, blnSqlServer)
+        Set objDetailMetadata = EI_TargetMetadata(tdfDetailTable, objDetailConnection, blnDetailSqlServer)
+        EI_RequireSameBackEnd blnSqlServer, blnDetailSqlServer, objTargetConnection, objDetailConnection
+        EI_FillLinkFields frmImport, objTargetMetadata, objDetailMetadata
         strLinkField = CStr(Nz(frmImport!cboLinkField, ""))
     End If
+    EI_CloseConnection objTargetConnection
+    EI_CloseConnection objDetailConnection
+    If mobjWorkbook Is Nothing Or Len(Nz(frmImport!cboSheetName, "")) = 0 Then Exit Function
     Set objWorksheet = mobjWorkbook.Worksheets(CStr(frmImport!cboSheetName))
     lngExcelRow = EI_HeaderRow(frmImport)
     EI_Bounds objWorksheet, lngLastRow, lngLastColumn
@@ -868,6 +887,7 @@ Public Function EI_Template() As Boolean
     Dim strMessage As String
     Dim lngColumnIndex As Long
     Dim blnSqlServer As Boolean
+    Dim blnDetailSqlServer As Boolean
     Dim blnDetailMode As Boolean
     If mblnImportBusy Then Exit Function
     Set frmImport = Forms(strIMPORT_FORM_NAME)
@@ -875,15 +895,16 @@ Public Function EI_Template() As Boolean
     Set dbsDatabase = CurrentDb
     Set tdfTargetTable = dbsDatabase.TableDefs(CStr(frmImport!cboTableName))
     Set objTargetMetadata = EI_TargetMetadata(tdfTargetTable, objTargetConnection, blnSqlServer)
-    EI_CloseConnection objTargetConnection
     blnDetailMode = Len(Nz(frmImport!cboDetailTable, "")) > 0
     If blnDetailMode Then
-        EI_FillLinkFields frmImport, dbsDatabase
         Set tdfDetailTable = dbsDatabase.TableDefs(CStr(frmImport!cboDetailTable))
-        Set objDetailMetadata = EI_TargetMetadata(tdfDetailTable, objDetailConnection, blnSqlServer)
-        EI_CloseConnection objDetailConnection
+        Set objDetailMetadata = EI_TargetMetadata(tdfDetailTable, objDetailConnection, blnDetailSqlServer)
+        EI_RequireSameBackEnd blnSqlServer, blnDetailSqlServer, objTargetConnection, objDetailConnection
+        EI_FillLinkFields frmImport, objTargetMetadata, objDetailMetadata
         strLinkField = CStr(Nz(frmImport!cboLinkField, ""))
     End If
+    EI_CloseConnection objTargetConnection
+    EI_CloseConnection objDetailConnection
     With Application.FileDialog(2)
         .Title = EI_Text("Save import template", "保存导入模板")
         If blnDetailMode Then
@@ -922,6 +943,8 @@ Public Function EI_Template() As Boolean
 Failed:
     strMessage = Err.Description
     On Error Resume Next
+    EI_CloseConnection objTargetConnection
+    EI_CloseConnection objDetailConnection
     If Not objTemplateWorkbook Is Nothing Then objTemplateWorkbook.Close False
     If Not objExcelApplication Is Nothing Then objExcelApplication.Quit
     On Error GoTo 0
@@ -1325,12 +1348,13 @@ Private Function EI_AccessParameterType(ByVal lngFieldType As Long) As Long
     End If
 End Function
 
-Private Function EI_MasterExists(ByVal objConnection As Object, ByVal strMasterTable As String, ByVal varStageRows As Variant, ByVal lngRowIndex As Long, ByRef udtColumns() As typImportColumn) As Boolean
+Private Function EI_MasterExists(ByVal objConnection As Object, ByVal strMasterSource As String, ByVal blnSqlServer As Boolean, ByVal varStageRows As Variant, ByVal lngRowIndex As Long, ByRef udtColumns() As typImportColumn) As Boolean
     Dim objCommand As Object
     Dim rstData As Object
     Dim varValue As Variant
     Dim strWhere As String
     Dim lngColumnIndex As Long
+    Dim lngParameterType As Long
     Set objCommand = EI_Command(objConnection, "")
     For lngColumnIndex = 1 To UBound(udtColumns)
         If udtColumns(lngColumnIndex).strRole = "KEY" Then
@@ -1340,11 +1364,16 @@ Private Function EI_MasterExists(ByVal objConnection As Object, ByVal strMasterT
                 strWhere = strWhere & EI_Q(udtColumns(lngColumnIndex).strFieldName) & " IS NULL"
             Else
                 strWhere = strWhere & EI_Q(udtColumns(lngColumnIndex).strFieldName) & "=?"
-                EI_AddParameter objCommand, EI_AccessParameterType(udtColumns(lngColumnIndex).lngFieldType), varValue, udtColumns(lngColumnIndex).lngFieldSize, udtColumns(lngColumnIndex).bytPrecision, udtColumns(lngColumnIndex).bytScale
+                If blnSqlServer Then
+                    lngParameterType = EI_AdoType(udtColumns(lngColumnIndex).lngFieldType)
+                Else
+                    lngParameterType = EI_AccessParameterType(udtColumns(lngColumnIndex).lngFieldType)
+                End If
+                EI_AddParameter objCommand, lngParameterType, varValue, udtColumns(lngColumnIndex).lngFieldSize, udtColumns(lngColumnIndex).bytPrecision, udtColumns(lngColumnIndex).bytScale
             End If
         End If
     Next
-    objCommand.CommandText = "SELECT Count(*) AS N FROM " & EI_Q(strMasterTable) & " WHERE " & strWhere
+    objCommand.CommandText = "SELECT Count(*) AS N FROM " & strMasterSource & " WHERE " & strWhere
     Set rstData = objCommand.Execute()
     EI_MasterExists = CLng(rstData!N) > 0
     rstData.Close
@@ -1352,7 +1381,7 @@ End Function
 
 ' Document-level checks: consistent master values, empty keys, existing documents.
 ' A document with any invalid row is rejected as a whole.
-Private Sub EI_ValidateDocuments(ByVal objConnection As Object, ByVal lngBatchID As Long, ByRef udtColumns() As typImportColumn, ByVal strMasterTable As String)
+Private Sub EI_ValidateDocuments(ByVal objConnection As Object, ByVal lngBatchID As Long, ByRef udtColumns() As typImportColumn, ByVal objLookupConnection As Object, ByVal strMasterSource As String, ByVal blnSqlServer As Boolean)
     On Error GoTo Failed
     Dim rstData As Object
     Dim varStageRows As Variant
@@ -1421,7 +1450,7 @@ Private Sub EI_ValidateDocuments(ByVal objConnection As Object, ByVal lngBatchID
             EI_CheckCancel
             If Not objBadGroups.Exists(varGroupKey) Then
                 lngFirstRow = objFirstRows(varGroupKey)
-                If EI_MasterExists(objConnection, strMasterTable, varStageRows, lngFirstRow, udtColumns) Then
+                If EI_MasterExists(objLookupConnection, strMasterSource, blnSqlServer, varStageRows, lngFirstRow, udtColumns) Then
                     lngExcelRow = CLng(varStageRows(0, lngFirstRow))
                     EI_LogError objConnection, lngBatchID, lngExcelRow, Null, Mid$(Replace(CStr(varGroupKey), strGROUP_SEPARATOR, " / "), 4), EI_Text("A master record with this document key already exists.", "主表中已存在相同单据键的记录。")
                     objErrorRows(lngExcelRow) = True
@@ -1710,26 +1739,36 @@ Private Function EI_AdoType(ByVal lngFieldType As Long) As Long
     End Select
 End Function
 
-Private Sub EI_ServerUpload(ByVal objLocalConnection As Object, ByVal objTargetConnection As Object, ByVal lngBatchID As Long, ByRef udtColumns() As typImportColumn)
+' With blnDocuments, also stores a document number (EI_Doc) per row; returns the document count.
+Private Function EI_ServerUpload(ByVal objLocalConnection As Object, ByVal objTargetConnection As Object, ByVal lngBatchID As Long, ByRef udtColumns() As typImportColumn, Optional ByVal blnDocuments As Boolean = False) As Long
     Dim rstData As Object
     Dim objCommand As Object
+    Dim objDocuments As Object
     Dim varStageRows As Variant
     Dim varValue As Variant
     Dim strTargetFields As String
     Dim strParameterMarkers As String
+    Dim strGroupKey As String
     Dim strSql As String
     Dim lngColumnIndex As Long
     Dim lngRowIndex As Long
     Dim lngBatchSize As Long
     Dim lngUploadedRows As Long
+    Dim blnHasKey As Boolean
     strTargetFields = "EI_Row"
     strParameterMarkers = "?"
+    If blnDocuments Then
+        strTargetFields = strTargetFields & ",EI_Doc"
+        strParameterMarkers = strParameterMarkers & ",?"
+        Set objDocuments = CreateObject("Scripting.Dictionary")
+        blnHasKey = EI_HasKeyColumns(udtColumns)
+    End If
     For lngColumnIndex = 1 To UBound(udtColumns)
         strTargetFields = strTargetFields & ",T" & lngColumnIndex
         strParameterMarkers = strParameterMarkers & ",?"
     Next
-    EI_CreateServerStage objTargetConnection, udtColumns
-    lngBatchSize = 2000 \ (UBound(udtColumns) + 1)
+    EI_CreateServerStage objTargetConnection, udtColumns, blnDocuments
+    lngBatchSize = 2000 \ (UBound(udtColumns) + 2)
     If lngBatchSize > 500 Then lngBatchSize = 500
     Set rstData = EI_ValidRows(objLocalConnection, lngBatchID)
     Do Until rstData.EOF
@@ -1741,6 +1780,11 @@ Private Sub EI_ServerUpload(ByVal objLocalConnection As Object, ByVal objTargetC
             If lngRowIndex > 0 Then strSql = strSql & ","
             strSql = strSql & "(" & strParameterMarkers & ")"
             EI_AddParameter objCommand, lngADO_INTEGER, CLng(varStageRows(0, lngRowIndex))
+            If blnDocuments Then
+                strGroupKey = EI_GroupKey(varStageRows, lngRowIndex, udtColumns, blnHasKey)
+                If Not objDocuments.Exists(strGroupKey) Then objDocuments.Add strGroupKey, objDocuments.Count + 1
+                EI_AddParameter objCommand, lngADO_INTEGER, CLng(objDocuments(strGroupKey))
+            End If
             For lngColumnIndex = 1 To UBound(udtColumns)
                 varValue = EI_Convert(varStageRows(lngColumnIndex, lngRowIndex), udtColumns(lngColumnIndex).lngFieldType, mlngExcelDateOffset)
                 EI_AddParameter objCommand, EI_AdoType(udtColumns(lngColumnIndex).lngFieldType), varValue, udtColumns(lngColumnIndex).lngFieldSize, udtColumns(lngColumnIndex).bytPrecision, udtColumns(lngColumnIndex).bytScale
@@ -1752,24 +1796,69 @@ Private Sub EI_ServerUpload(ByVal objLocalConnection As Object, ByVal objTargetC
         EI_Status EI_Format(EI_Text("Uploading SQL Server staging rows in batches: {0}", "正在分批上传 SQL Server 暂存表：{0} 行"), lngUploadedRows)
     Loop
     rstData.Close
-End Sub
+    If blnDocuments Then EI_ServerUpload = objDocuments.Count
+End Function
 
-Private Function EI_ServerAppend(ByVal objTargetConnection As Object, ByVal strTableName As String, ByVal strTargetFields As String, ByVal strStageFields As String) As Long
+' Collects the EI_* values selected at the end of a multi-statement batch.
+Private Function EI_ServerValues(ByVal objTargetConnection As Object, ByVal strSql As String) As Object
     Dim rstData As Object
     Dim fldField As Object
-    EI_ServerAppend = -1
-    Set rstData = objTargetConnection.Execute("SET NOCOUNT ON; DECLARE @EI_Count int; INSERT INTO " & strTableName & " (" & strTargetFields & ") SELECT " & strStageFields & " FROM #EI_Stage; SET @EI_Count=@@ROWCOUNT; SELECT @EI_Count AS EI_Appended;")
+    Dim objValues As Object
+    Set objValues = CreateObject("Scripting.Dictionary")
+    Set rstData = objTargetConnection.Execute(strSql)
     Do Until rstData Is Nothing
         If rstData.State <> 0 Then
-            For Each fldField In rstData.Fields
-                If fldField.Name = "EI_Appended" Then
-                    If Not rstData.EOF Then EI_ServerAppend = CLng(fldField.Value)
-                End If
-            Next
+            If Not rstData.EOF Then
+                For Each fldField In rstData.Fields
+                    If Left$(fldField.Name, 3) = "EI_" Then objValues(fldField.Name) = fldField.Value
+                Next
+            End If
         End If
         Set rstData = rstData.NextRecordset
     Loop
-    If EI_ServerAppend < 0 Then Err.Raise vbObjectError + 2137, , EI_Text("SQL Server did not return the appended row count; the batch was not committed.", "SQL Server 未返回追加行数，拒绝提交。")
+    Set EI_ServerValues = objValues
+End Function
+
+Private Function EI_ServerAppend(ByVal objTargetConnection As Object, ByVal strTableName As String, ByVal strTargetFields As String, ByVal strStageFields As String) As Long
+    Dim objValues As Object
+    Set objValues = EI_ServerValues(objTargetConnection, "SET NOCOUNT ON; DECLARE @EI_Count int; INSERT INTO " & strTableName & " (" & strTargetFields & ") SELECT " & strStageFields & " FROM #EI_Stage; SET @EI_Count=@@ROWCOUNT; DROP TABLE #EI_Stage; SELECT @EI_Count AS EI_Appended;")
+    If Not objValues.Exists("EI_Appended") Then Err.Raise vbObjectError + 2137, , EI_Text("SQL Server did not return the appended row count; the batch was not committed.", "SQL Server 未返回追加行数，拒绝提交。")
+    EI_ServerAppend = CLng(objValues("EI_Appended"))
+End Function
+
+' MERGE ... ON 1=0 lets OUTPUT pair each staged document with its new IDENTITY value.
+Private Function EI_ServerDocumentSql(ByVal strMasterSource As String, ByVal strMasterKeyField As String, ByVal strDetailSource As String, ByVal strLinkField As String, ByRef udtColumns() As typImportColumn) As String
+    Dim strMasterFields As String
+    Dim strMasterValues As String
+    Dim strDetailFields As String
+    Dim strDetailValues As String
+    Dim lngColumnIndex As Long
+    For lngColumnIndex = 1 To UBound(udtColumns)
+        If udtColumns(lngColumnIndex).strRole = "DETAIL" Then
+            strDetailFields = strDetailFields & "," & EI_Q(udtColumns(lngColumnIndex).strFieldName)
+            strDetailValues = strDetailValues & ",s.T" & lngColumnIndex
+        Else
+            strMasterFields = strMasterFields & "," & EI_Q(udtColumns(lngColumnIndex).strFieldName)
+            strMasterValues = strMasterValues & ",s.T" & lngColumnIndex
+        End If
+    Next
+    EI_ServerDocumentSql = "SET NOCOUNT ON; DECLARE @EI_Masters int, @EI_Details int; " & _
+        "IF OBJECT_ID('tempdb..#EI_IDs') IS NOT NULL DROP TABLE #EI_IDs; " & _
+        "CREATE TABLE #EI_IDs (EI_Doc int NOT NULL PRIMARY KEY, EI_ID bigint NOT NULL); " & _
+        "MERGE INTO " & strMasterSource & " AS t USING (SELECT s.EI_Doc" & strMasterValues & " FROM #EI_Stage AS s WHERE s.EI_Row=(SELECT MIN(x.EI_Row) FROM #EI_Stage AS x WHERE x.EI_Doc=s.EI_Doc)) AS s ON 1=0 " & _
+        "WHEN NOT MATCHED THEN INSERT (" & Mid$(strMasterFields, 2) & ") VALUES (" & Mid$(strMasterValues, 2) & ") " & _
+        "OUTPUT s.EI_Doc, inserted." & EI_Q(strMasterKeyField) & " INTO #EI_IDs (EI_Doc, EI_ID); " & _
+        "SET @EI_Masters=@@ROWCOUNT; " & _
+        "INSERT INTO " & strDetailSource & " (" & EI_Q(strLinkField) & strDetailFields & ") SELECT m.EI_ID" & strDetailValues & " FROM #EI_Stage AS s INNER JOIN #EI_IDs AS m ON m.EI_Doc=s.EI_Doc ORDER BY s.EI_Row; " & _
+        "SET @EI_Details=@@ROWCOUNT; DROP TABLE #EI_IDs; DROP TABLE #EI_Stage; SELECT @EI_Masters AS EI_Masters, @EI_Details AS EI_Details;"
+End Function
+
+Private Function EI_ServerDocuments(ByVal objTargetConnection As Object, ByVal strSql As String, ByRef lngMasterRows As Long) As Long
+    Dim objValues As Object
+    Set objValues = EI_ServerValues(objTargetConnection, strSql)
+    If Not objValues.Exists("EI_Masters") Or Not objValues.Exists("EI_Details") Then Err.Raise vbObjectError + 2137, , EI_Text("SQL Server did not return the appended row count; the batch was not committed.", "SQL Server 未返回追加行数，拒绝提交。")
+    lngMasterRows = CLng(objValues("EI_Masters"))
+    EI_ServerDocuments = CLng(objValues("EI_Details"))
 End Function
 
 Private Function EI_AdoErrors(ByVal objConnection As Object) As String
@@ -1800,8 +1889,11 @@ Public Function EI_Run(Optional ByVal blnSilent As Boolean = False) As Boolean
     Dim objDetailMetadata As Object
     Dim strLinkField As String
     Dim strMasterKeyField As String
+    Dim strMasterSource As String
     Dim lngMasterRows As Long
+    Dim lngDocumentCount As Long
     Dim blnDetailSqlServer As Boolean
+    Dim blnLinkValid As Boolean
     Dim rstData As Object
     Dim varFieldMappings As Variant
     Dim varAffectedRows As Variant
@@ -1838,15 +1930,21 @@ Public Function EI_Run(Optional ByVal blnSilent As Boolean = False) As Boolean
     Set objLocalConnection = EI_LocalConnection()
     Set objTargetMetadata = EI_TargetMetadata(tdfTargetTable, objTargetConnection, blnSqlServer)
     If mblnDetailMode Then
-        EI_RequireAccessTable tdfTargetTable
-        strMasterKeyField = EI_AutoNumberField(tdfTargetTable)
+        strMasterKeyField = EI_AutoNumberField(objTargetMetadata, tdfTargetTable.Name)
         Set tdfDetailTable = dbsDatabase.TableDefs(CStr(Nz(frmImport!cboDetailTable, "")))
-        EI_RequireAccessTable tdfDetailTable
         Set objDetailMetadata = EI_TargetMetadata(tdfDetailTable, objDetailConnection, blnDetailSqlServer)
+        EI_RequireSameBackEnd blnSqlServer, blnDetailSqlServer, objTargetConnection, objDetailConnection
         EI_CloseConnection objDetailConnection
         strLinkField = CStr(Nz(frmImport!cboLinkField, ""))
         If Len(strLinkField) = 0 Then Err.Raise vbObjectError + 2161, , EI_Text("Select the detail link field.", "请选择子表关联字段。")
-        If Not objDetailMetadata.Exists(strLinkField) Then Err.Raise vbObjectError + 2161, , EI_Text("The detail link field cannot be written: ", "子表关联字段不可写入：") & strLinkField
+        blnLinkValid = objDetailMetadata.Exists(strLinkField)
+        If blnLinkValid Then blnLinkValid = EI_IsLinkField(objDetailMetadata(strLinkField))
+        If Not blnLinkValid Then Err.Raise vbObjectError + 2161, , EI_Text("The detail link field cannot be written: ", "子表关联字段不可写入：") & strLinkField
+        If blnSqlServer Then
+            strMasterSource = EI_ServerTable(tdfTargetTable.SourceTableName)
+        Else
+            strMasterSource = EI_Q(tdfTargetTable.Name)
+        End If
     End If
     Set rstData = objLocalConnection.Execute("SELECT ColIndex,AccessField,KeyColumn FROM tblEI_Map WHERE SkipColumn=False ORDER BY ColIndex")
     If rstData.EOF Then Err.Raise vbObjectError + 2115, , EI_Text("Select at least one column to import.", "至少需要选择一列。")
@@ -1869,7 +1967,11 @@ Public Function EI_Run(Optional ByVal blnSilent As Boolean = False) As Boolean
     Set rstData = Nothing
     lngRejectedRows = EI_ValidateStage(objLocalConnection, lngBatchID, udtColumns)
     If mblnDetailMode Then
-        EI_ValidateDocuments objLocalConnection, lngBatchID, udtColumns, tdfTargetTable.Name
+        If blnSqlServer Then
+            EI_ValidateDocuments objLocalConnection, lngBatchID, udtColumns, objTargetConnection, strMasterSource, True
+        Else
+            EI_ValidateDocuments objLocalConnection, lngBatchID, udtColumns, objLocalConnection, strMasterSource, False
+        End If
         lngRejectedRows = EI_RejectedRows(objLocalConnection, lngBatchID)
     End If
     For lngColumnIndex = 1 To UBound(udtColumns)
@@ -1885,7 +1987,7 @@ Public Function EI_Run(Optional ByVal blnSilent As Boolean = False) As Boolean
         strMessage = EI_Format(EI_Text("{0} rows failed validation; nothing was written to the target table. See Error details.", "有 {0} 行未通过校验；目标表未写入任何数据。请查看错误明细。"), lngRejectedRows)
     Else
         EI_CheckCancel
-        If mblnDetailMode Then
+        If mblnDetailMode And Not blnSqlServer Then
             EI_CreateDetailStage objLocalConnection, udtColumns
             Set objTargetConnection = objLocalConnection
         ElseIf Not blnSqlServer Then
@@ -1896,7 +1998,13 @@ Public Function EI_Run(Optional ByVal blnSilent As Boolean = False) As Boolean
         EI_CheckCancel
         objTargetConnection.BeginTrans
         blnInTransaction = True
-        If mblnDetailMode Then
+        If mblnDetailMode And blnSqlServer Then
+            lngDocumentCount = EI_ServerUpload(objLocalConnection, objTargetConnection, lngBatchID, udtColumns, True)
+            EI_CheckCancel
+            EI_Status EI_Text("Writing master and detail rows on SQL Server in one batch; this step cannot be cancelled...", "正在 SQL Server 上批量写入主表和子表；此步骤结束前无法取消...")
+            lngImportedRows = EI_ServerDocuments(objTargetConnection, EI_ServerDocumentSql(strMasterSource, strMasterKeyField, EI_ServerTable(tdfDetailTable.SourceTableName), strLinkField, udtColumns), lngMasterRows)
+            If lngMasterRows <> lngDocumentCount Then Err.Raise vbObjectError + 2162, , EI_Text("The number of master records written does not match the documents; the batch was not committed.", "写入的主表记录数与单据数不符，已拒绝提交。")
+        ElseIf mblnDetailMode Then
             lngMasterRows = EI_WriteDocuments(objTargetConnection, lngBatchID, udtColumns, tdfTargetTable.Name, strMasterKeyField)
             EI_Status EI_Text("Appending detail rows in one ADO batch; this step cannot be cancelled...", "正在通过 ADO 批量追加子表；此步骤结束前无法取消...")
             objTargetConnection.Execute EI_DetailAppendSql(tdfDetailTable.Name, strLinkField, udtColumns), varAffectedRows, lngADO_EXECUTE_NO_RECORDS
@@ -1969,6 +2077,7 @@ Failed:
     End If
     If Not objLocalConnection Is Nothing Then EI_DropStage objLocalConnection
     If blnSqlServer Then EI_CloseConnection objTargetConnection
+    EI_CloseConnection objDetailConnection
     EI_CloseConnection objLocalConnection
     EI_SetBusy False
     EI_Status strMessage
