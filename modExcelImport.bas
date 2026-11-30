@@ -671,6 +671,61 @@ Private Function EI_AutoNumberField(ByVal objMetadata As Object, ByVal strTableN
     Err.Raise vbObjectError + 2151, , EI_Text("The master table must have an AutoNumber (SQL Server: int/bigint IDENTITY) primary key: ", "主表必须使用自动编号（SQL Server 为 int/bigint IDENTITY）主键：") & strTableName
 End Function
 
+' Unique indexes without identity columns: index name -> array of field names.
+Private Function EI_UniqueKeys(ByVal tdfTable As DAO.TableDef, ByVal objConnection As Object, ByVal blnSqlServer As Boolean, ByVal objMetadata As Object) As Object
+    Dim objUniqueKeys As Object
+    Dim objFieldLists As Object
+    Dim objCommand As Object
+    Dim rstData As Object
+    Dim idxIndex As DAO.Index
+    Dim fldField As DAO.Field
+    Dim varIndexName As Variant
+    Dim varFieldName As Variant
+    Dim strIndexName As String
+    Dim blnUsable As Boolean
+    Set objFieldLists = CreateObject("Scripting.Dictionary")
+    If blnSqlServer Then
+        Set objCommand = EI_Command(objConnection, "SELECT i.name AS IndexName,c.name AS ColumnName FROM sys.indexes AS i INNER JOIN sys.index_columns AS ic ON ic.object_id=i.object_id AND ic.index_id=i.index_id INNER JOIN sys.columns AS c ON c.object_id=ic.object_id AND c.column_id=ic.column_id WHERE i.object_id=OBJECT_ID(?) AND i.is_unique=1 AND i.has_filter=0 AND ic.is_included_column=0 ORDER BY i.index_id,ic.key_ordinal")
+        EI_AddParameter objCommand, lngADO_UNICODE_TEXT, tdfTable.SourceTableName, 776
+        Set rstData = objCommand.Execute
+        Do Until rstData.EOF
+            strIndexName = CStr(rstData!IndexName)
+            If objFieldLists.Exists(strIndexName) Then
+                objFieldLists(strIndexName) = objFieldLists(strIndexName) & vbTab & CStr(rstData!ColumnName)
+            Else
+                objFieldLists.Add strIndexName, CStr(rstData!ColumnName)
+            End If
+            rstData.MoveNext
+        Loop
+        rstData.Close
+    Else
+        For Each idxIndex In tdfTable.Indexes
+            If idxIndex.Unique Then
+                For Each fldField In idxIndex.Fields
+                    If objFieldLists.Exists(idxIndex.Name) Then
+                        objFieldLists(idxIndex.Name) = objFieldLists(idxIndex.Name) & vbTab & fldField.Name
+                    Else
+                        objFieldLists.Add idxIndex.Name, fldField.Name
+                    End If
+                Next
+            End If
+        Next
+    End If
+    Set objUniqueKeys = CreateObject("Scripting.Dictionary")
+    For Each varIndexName In objFieldLists.Keys
+        blnUsable = True
+        For Each varFieldName In Split(objFieldLists(varIndexName), vbTab)
+            If Not objMetadata.Exists(CStr(varFieldName)) Then
+                blnUsable = False
+            ElseIf CBool(objMetadata(CStr(varFieldName))("Identity")) Then
+                blnUsable = False
+            End If
+        Next
+        If blnUsable Then objUniqueKeys.Add varIndexName, Split(objFieldLists(varIndexName), vbTab)
+    Next
+    Set EI_UniqueKeys = objUniqueKeys
+End Function
+
 ' Lists integer fields of the detail table that can hold the master AutoNumber.
 Private Sub EI_FillLinkFields(ByVal frmImport As Access.Form, ByVal objMasterMetadata As Object, ByVal objDetailMetadata As Object)
     Dim varFieldKey As Variant
@@ -740,8 +795,11 @@ Public Function EI_Map() As Boolean
     Dim objDetailConnection As Object
     Dim objTargetMetadata As Object
     Dim objDetailMetadata As Object
+    Dim objUniqueKeys As Object
     Dim objWorksheet As Object
     Dim varHeaders As Variant
+    Dim varIndexName As Variant
+    Dim varFieldName As Variant
     Dim varMarkers As Variant
     Dim varValue As Variant
     Dim strHeaderText As String
@@ -757,6 +815,8 @@ Public Function EI_Map() As Boolean
     Dim blnSqlServer As Boolean
     Dim blnDetailSqlServer As Boolean
     Dim blnHasMarkers As Boolean
+    Dim blnHasKeyMarker As Boolean
+    Dim blnIndexMapped As Boolean
     Dim blnInTransaction As Boolean
     Dim strMessage As String
     Set frmImport = Forms(strIMPORT_FORM_NAME)
@@ -781,6 +841,7 @@ Public Function EI_Map() As Boolean
         EI_RequireSameBackEnd blnSqlServer, blnDetailSqlServer, objTargetConnection, objDetailConnection
         EI_FillLinkFields frmImport, objTargetMetadata, objDetailMetadata
         strLinkField = CStr(Nz(frmImport!cboLinkField, ""))
+        Set objUniqueKeys = EI_UniqueKeys(tdfTargetTable, objTargetConnection, blnSqlServer, objTargetMetadata)
     End If
     EI_CloseConnection objTargetConnection
     EI_CloseConnection objDetailConnection
@@ -840,8 +901,27 @@ Public Function EI_Map() As Boolean
         If Len(strMatchedField) > 0 Then objCommand.Parameters(3).Value = strMatchedField
         objCommand.Parameters(4).Value = CLng(Len(strMatchedField) = 0)
         objCommand.Parameters(5).Value = CLng(strRole = "KEY" And Left$(strMatchedField, 2) = strMASTER_PREFIX)
+        If strRole = "KEY" And Left$(strMatchedField, 2) = strMASTER_PREFIX Then blnHasKeyMarker = True
         objCommand.Execute , , lngADO_EXECUTE_NO_RECORDS
     Next
+    ' Without key markers, the first fully mapped master unique index becomes the document key.
+    If mblnDetailMode And Not blnHasKeyMarker Then
+        For Each varIndexName In objUniqueKeys.Keys
+            blnIndexMapped = True
+            For Each varFieldName In objUniqueKeys(varIndexName)
+                If Not objUsedFields.Exists(strMASTER_PREFIX & CStr(varFieldName)) Then blnIndexMapped = False
+            Next
+            If blnIndexMapped Then
+                Set objCommand = EI_Command(objConnection, "UPDATE tblEI_Map SET KeyColumn=True WHERE AccessField=?")
+                EI_AddParameter objCommand, lngADO_UNICODE_TEXT, "", 80
+                For Each varFieldName In objUniqueKeys(varIndexName)
+                    objCommand.Parameters(0).Value = strMASTER_PREFIX & CStr(varFieldName)
+                    objCommand.Execute , , lngADO_EXECUTE_NO_RECORDS
+                Next
+                Exit For
+            End If
+        Next
+    End If
     objConnection.CommitTrans
     blnInTransaction = False
     EI_CloseConnection objConnection
@@ -1348,29 +1428,29 @@ Private Function EI_AccessParameterType(ByVal lngFieldType As Long) As Long
     End If
 End Function
 
-Private Function EI_MasterExists(ByVal objConnection As Object, ByVal strMasterSource As String, ByVal blnSqlServer As Boolean, ByVal varStageRows As Variant, ByVal lngRowIndex As Long, ByRef udtColumns() As typImportColumn) As Boolean
+Private Function EI_MasterExists(ByVal objConnection As Object, ByVal strMasterSource As String, ByVal blnSqlServer As Boolean, ByVal varStageRows As Variant, ByVal lngRowIndex As Long, ByRef udtColumns() As typImportColumn, ByVal varColumns As Variant) As Boolean
     Dim objCommand As Object
     Dim rstData As Object
     Dim varValue As Variant
+    Dim varColumn As Variant
     Dim strWhere As String
     Dim lngColumnIndex As Long
     Dim lngParameterType As Long
     Set objCommand = EI_Command(objConnection, "")
-    For lngColumnIndex = 1 To UBound(udtColumns)
-        If udtColumns(lngColumnIndex).strRole = "KEY" Then
-            If Len(strWhere) > 0 Then strWhere = strWhere & " AND "
-            varValue = EI_Convert(varStageRows(lngColumnIndex, lngRowIndex), udtColumns(lngColumnIndex).lngFieldType, mlngExcelDateOffset)
-            If IsNull(varValue) Then
-                strWhere = strWhere & EI_Q(udtColumns(lngColumnIndex).strFieldName) & " IS NULL"
+    For Each varColumn In varColumns
+        lngColumnIndex = CLng(varColumn)
+        If Len(strWhere) > 0 Then strWhere = strWhere & " AND "
+        varValue = EI_Convert(varStageRows(lngColumnIndex, lngRowIndex), udtColumns(lngColumnIndex).lngFieldType, mlngExcelDateOffset)
+        If IsNull(varValue) Then
+            strWhere = strWhere & EI_Q(udtColumns(lngColumnIndex).strFieldName) & " IS NULL"
+        Else
+            strWhere = strWhere & EI_Q(udtColumns(lngColumnIndex).strFieldName) & "=?"
+            If blnSqlServer Then
+                lngParameterType = EI_AdoType(udtColumns(lngColumnIndex).lngFieldType)
             Else
-                strWhere = strWhere & EI_Q(udtColumns(lngColumnIndex).strFieldName) & "=?"
-                If blnSqlServer Then
-                    lngParameterType = EI_AdoType(udtColumns(lngColumnIndex).lngFieldType)
-                Else
-                    lngParameterType = EI_AccessParameterType(udtColumns(lngColumnIndex).lngFieldType)
-                End If
-                EI_AddParameter objCommand, lngParameterType, varValue, udtColumns(lngColumnIndex).lngFieldSize, udtColumns(lngColumnIndex).bytPrecision, udtColumns(lngColumnIndex).bytScale
+                lngParameterType = EI_AccessParameterType(udtColumns(lngColumnIndex).lngFieldType)
             End If
+            EI_AddParameter objCommand, lngParameterType, varValue, udtColumns(lngColumnIndex).lngFieldSize, udtColumns(lngColumnIndex).bytPrecision, udtColumns(lngColumnIndex).bytScale
         End If
     Next
     objCommand.CommandText = "SELECT Count(*) AS N FROM " & strMasterSource & " WHERE " & strWhere
@@ -1379,9 +1459,71 @@ Private Function EI_MasterExists(ByVal objConnection As Object, ByVal strMasterS
     rstData.Close
 End Function
 
+' Column indexes of the master columns covering a unique index; Empty when not fully mapped or same as the document key.
+Private Function EI_IndexColumns(ByRef udtColumns() As typImportColumn, ByVal varFieldNames As Variant) As Variant
+    Dim lngColumns() As Long
+    Dim varFieldName As Variant
+    Dim lngColumnIndex As Long
+    Dim lngFound As Long
+    Dim lngKeyColumns As Long
+    Dim blnAllKey As Boolean
+    ReDim lngColumns(0 To UBound(varFieldNames))
+    blnAllKey = True
+    For Each varFieldName In varFieldNames
+        For lngColumnIndex = 1 To UBound(udtColumns)
+            If udtColumns(lngColumnIndex).strRole <> "DETAIL" And StrComp(udtColumns(lngColumnIndex).strFieldName, CStr(varFieldName), vbTextCompare) = 0 Then Exit For
+        Next
+        If lngColumnIndex > UBound(udtColumns) Then Exit Function
+        If udtColumns(lngColumnIndex).strRole <> "KEY" Then blnAllKey = False
+        lngColumns(lngFound) = lngColumnIndex
+        lngFound = lngFound + 1
+    Next
+    For lngColumnIndex = 1 To UBound(udtColumns)
+        If udtColumns(lngColumnIndex).strRole = "KEY" Then lngKeyColumns = lngKeyColumns + 1
+    Next
+    If blnAllKey And lngKeyColumns = lngFound Then Exit Function
+    EI_IndexColumns = lngColumns
+End Function
+
+Private Function EI_KeyColumns(ByRef udtColumns() As typImportColumn) As Variant
+    Dim lngColumns() As Long
+    Dim lngColumnIndex As Long
+    Dim lngFound As Long
+    ReDim lngColumns(0 To UBound(udtColumns) - 1)
+    For lngColumnIndex = 1 To UBound(udtColumns)
+        If udtColumns(lngColumnIndex).strRole = "KEY" Then
+            lngColumns(lngFound) = lngColumnIndex
+            lngFound = lngFound + 1
+        End If
+    Next
+    ReDim Preserve lngColumns(0 To lngFound - 1)
+    EI_KeyColumns = lngColumns
+End Function
+
+' Empty when any value is blank: blank values never collide in the in-file check.
+Private Function EI_ColumnValues(ByVal varStageRows As Variant, ByVal lngRowIndex As Long, ByVal varColumns As Variant) As String
+    Dim varColumn As Variant
+    Dim strValue As String
+    Dim strValues As String
+    For Each varColumn In varColumns
+        strValue = EI_TrimText(varStageRows(CLng(varColumn), lngRowIndex))
+        If Len(strValue) = 0 Then Exit Function
+        strValues = strValues & strGROUP_SEPARATOR & strValue
+    Next
+    EI_ColumnValues = strValues
+End Function
+
+Private Sub EI_RejectGroup(ByVal objConnection As Object, ByVal lngBatchID As Long, ByVal varStageRows As Variant, ByVal lngRowIndex As Long, ByVal varGroupKey As Variant, ByVal strValues As String, ByVal strReason As String, ByVal objErrorRows As Object, ByVal objBadGroups As Object)
+    Dim lngExcelRow As Long
+    lngExcelRow = CLng(varStageRows(0, lngRowIndex))
+    EI_LogError objConnection, lngBatchID, lngExcelRow, Null, Mid$(Replace(strValues, strGROUP_SEPARATOR, " / "), 4), strReason
+    objErrorRows(lngExcelRow) = True
+    objBadGroups(varGroupKey) = True
+End Sub
+
 ' Document-level checks: consistent master values, empty keys, existing documents.
 ' A document with any invalid row is rejected as a whole.
-Private Sub EI_ValidateDocuments(ByVal objConnection As Object, ByVal lngBatchID As Long, ByRef udtColumns() As typImportColumn, ByVal objLookupConnection As Object, ByVal strMasterSource As String, ByVal blnSqlServer As Boolean)
+Private Sub EI_ValidateDocuments(ByVal objConnection As Object, ByVal lngBatchID As Long, ByRef udtColumns() As typImportColumn, ByVal objLookupConnection As Object, ByVal strMasterSource As String, ByVal blnSqlServer As Boolean, ByVal objUniqueKeys As Object)
     On Error GoTo Failed
     Dim rstData As Object
     Dim varStageRows As Variant
@@ -1389,7 +1531,12 @@ Private Sub EI_ValidateDocuments(ByVal objConnection As Object, ByVal lngBatchID
     Dim objErrorRows As Object
     Dim objFirstRows As Object
     Dim objBadGroups As Object
+    Dim objSeenValues As Object
     Dim varGroupKey As Variant
+    Dim varIndexName As Variant
+    Dim varColumns As Variant
+    Dim strValues As String
+    Dim lngOtherRow As Long
     Dim lngRowIndex As Long
     Dim lngFirstRow As Long
     Dim lngColumnIndex As Long
@@ -1450,7 +1597,7 @@ Private Sub EI_ValidateDocuments(ByVal objConnection As Object, ByVal lngBatchID
             EI_CheckCancel
             If Not objBadGroups.Exists(varGroupKey) Then
                 lngFirstRow = objFirstRows(varGroupKey)
-                If EI_MasterExists(objLookupConnection, strMasterSource, blnSqlServer, varStageRows, lngFirstRow, udtColumns) Then
+                If EI_MasterExists(objLookupConnection, strMasterSource, blnSqlServer, varStageRows, lngFirstRow, udtColumns, EI_KeyColumns(udtColumns)) Then
                     lngExcelRow = CLng(varStageRows(0, lngFirstRow))
                     EI_LogError objConnection, lngBatchID, lngExcelRow, Null, Mid$(Replace(CStr(varGroupKey), strGROUP_SEPARATOR, " / "), 4), EI_Text("A master record with this document key already exists.", "主表中已存在相同单据键的记录。")
                     objErrorRows(lngExcelRow) = True
@@ -1459,6 +1606,41 @@ Private Sub EI_ValidateDocuments(ByVal objConnection As Object, ByVal lngBatchID
             End If
         Next
     End If
+    ' Master unique indexes: documents must not collide with each other or with existing records.
+    For Each varIndexName In objUniqueKeys.Keys
+        varColumns = EI_IndexColumns(udtColumns, objUniqueKeys(varIndexName))
+        If Not IsEmpty(varColumns) Then
+            Set objSeenValues = CreateObject("Scripting.Dictionary")
+            objSeenValues.CompareMode = vbTextCompare
+            For Each varGroupKey In objFirstRows.Keys
+                EI_CheckCancel
+                lngFirstRow = objFirstRows(varGroupKey)
+                strValues = EI_ColumnValues(varStageRows, lngFirstRow, varColumns)
+                If Len(strValues) > 0 Then
+                    If objSeenValues.Exists(strValues) Then
+                        lngOtherRow = objFirstRows(objSeenValues(strValues))
+                        strMessage = EI_Format(EI_Text("Rows {0} and {1} are different documents but have the same value for unique index {2}. Tick the document key columns so that rows of one document are grouped together.", "第 {0} 行与第 {1} 行属于不同单据，但唯一索引 {2} 的值相同。请勾选单据键列，使同一单据的行合并在一起。"), varStageRows(0, lngOtherRow), varStageRows(0, lngFirstRow), varIndexName)
+                        If Not objBadGroups.Exists(objSeenValues(strValues)) Then EI_RejectGroup objConnection, lngBatchID, varStageRows, lngOtherRow, objSeenValues(strValues), strValues, strMessage, objErrorRows, objBadGroups
+                        If Not objBadGroups.Exists(varGroupKey) Then EI_RejectGroup objConnection, lngBatchID, varStageRows, lngFirstRow, varGroupKey, strValues, strMessage, objErrorRows, objBadGroups
+                    Else
+                        objSeenValues.Add strValues, varGroupKey
+                    End If
+                End If
+            Next
+            For Each varGroupKey In objFirstRows.Keys
+                EI_CheckCancel
+                If Not objBadGroups.Exists(varGroupKey) Then
+                    lngFirstRow = objFirstRows(varGroupKey)
+                    strValues = EI_ColumnValues(varStageRows, lngFirstRow, varColumns)
+                    If Len(strValues) > 0 Then
+                        If EI_MasterExists(objLookupConnection, strMasterSource, blnSqlServer, varStageRows, lngFirstRow, udtColumns, varColumns) Then
+                            EI_RejectGroup objConnection, lngBatchID, varStageRows, lngFirstRow, varGroupKey, strValues, EI_Format(EI_Text("The master table already has a record with the same value for unique index {0}.", "主表中已存在唯一索引 {0} 值相同的记录。"), varIndexName), objErrorRows, objBadGroups
+                        End If
+                    End If
+                End If
+            Next
+        End If
+    Next
     For lngRowIndex = 0 To UBound(varStageRows, 2)
         lngExcelRow = CLng(varStageRows(0, lngRowIndex))
         If objBadGroups.Exists(strGroupKeys(lngRowIndex)) And Not objErrorRows.Exists(lngExcelRow) Then
@@ -1887,6 +2069,7 @@ Public Function EI_Run(Optional ByVal blnSilent As Boolean = False) As Boolean
     Dim objDetailConnection As Object
     Dim objTargetMetadata As Object
     Dim objDetailMetadata As Object
+    Dim objUniqueKeys As Object
     Dim strLinkField As String
     Dim strMasterKeyField As String
     Dim strMasterSource As String
@@ -1945,6 +2128,7 @@ Public Function EI_Run(Optional ByVal blnSilent As Boolean = False) As Boolean
         Else
             strMasterSource = EI_Q(tdfTargetTable.Name)
         End If
+        Set objUniqueKeys = EI_UniqueKeys(tdfTargetTable, objTargetConnection, blnSqlServer, objTargetMetadata)
     End If
     Set rstData = objLocalConnection.Execute("SELECT ColIndex,AccessField,KeyColumn FROM tblEI_Map WHERE SkipColumn=False ORDER BY ColIndex")
     If rstData.EOF Then Err.Raise vbObjectError + 2115, , EI_Text("Select at least one column to import.", "至少需要选择一列。")
@@ -1968,9 +2152,9 @@ Public Function EI_Run(Optional ByVal blnSilent As Boolean = False) As Boolean
     lngRejectedRows = EI_ValidateStage(objLocalConnection, lngBatchID, udtColumns)
     If mblnDetailMode Then
         If blnSqlServer Then
-            EI_ValidateDocuments objLocalConnection, lngBatchID, udtColumns, objTargetConnection, strMasterSource, True
+            EI_ValidateDocuments objLocalConnection, lngBatchID, udtColumns, objTargetConnection, strMasterSource, True, objUniqueKeys
         Else
-            EI_ValidateDocuments objLocalConnection, lngBatchID, udtColumns, objLocalConnection, strMasterSource, False
+            EI_ValidateDocuments objLocalConnection, lngBatchID, udtColumns, objLocalConnection, strMasterSource, False, objUniqueKeys
         End If
         lngRejectedRows = EI_RejectedRows(objLocalConnection, lngBatchID)
     End If
