@@ -99,7 +99,7 @@ DoCmd.OpenForm "frmExcelImport", , , , , , "客户"        ' 预设并锁定目�
 
 ### 主子表导入
 
-适用于“一张 Excel、每行一条明细、主表信息逐行重复”的单据数据，例如销售订单：
+适用于“一张 Excel、多张单据、每行一条明细、主表信息逐行重复”的单据数据，例如销售订单：
 
 | 主表键 | 主表 | 主表 | 子表 | 子表 | 子表 |
 | --- | --- | --- | --- | --- | --- |
@@ -120,7 +120,7 @@ DoCmd.OpenForm "frmExcelImport", , , , , , "客户"        ' 预设并锁定目�
 
 1. 选择“目标表”（主表）和“子表（可选）”，确认“关联字段”。
 2. 点击“生成模板”，得到带标记行的 Excel 模板：第 1 行为“主表键 / 主表 / 子表”，第 2 行为标题（优先使用字段 Caption），主表列浅蓝、子表列浅绿，必填字段标题为红色，文本列预设为文本格式。
-3. 按模板填写数据：同一张单据的每一行都要重复填写主表列。
+3. 按模板填写数据：一个文件可包含多张单据；同一张单据的每一行都要填写单据键，主表列建议逐行重复填写（导入时以该单据第一行为准）。
 4. 选择该 Excel 文件。识别到第 1 行的标记后，标题行自动设为第 2 行，并按标记把列匹配到主表或子表字段；映射下拉框显示为“主表 · 字段 / 子表 · 字段”，标记为“主表键”的列自动勾选“单据键”。
 5. 检查映射后点击“开始导入”。
 
@@ -328,7 +328,7 @@ DoCmd.OpenForm "frmExcelImport", , , , , , "Customers"   ' preset and lock the t
 
 ### Master-detail import
 
-For document data where each Excel row is one line and the header values repeat on every line, for example sales orders:
+For document data where one Excel sheet holds multiple documents, each row is one line, and the header values repeat on every line, for example sales orders:
 
 | Master key | Master | Master | Detail | Detail | Detail |
 | --- | --- | --- | --- | --- | --- |
@@ -349,7 +349,7 @@ The result is 2 master rows and 3 detail rows; the detail link field receives th
 
 1. Choose the target (master) table and the detail table, and confirm the link field.
 2. Click "Create template" to save an Excel template. Row 1 holds the markers "Master key / Master / Detail", row 2 holds the headers (field Caption when available). Master columns are light blue, detail columns light green, required headers are red, and text columns are preformatted as text.
-3. Fill in the data, repeating the master columns on every line of the same document.
+3. Fill in the data. One file can hold multiple documents; every line needs the document key, and repeating the master columns on every line is recommended (the first line of each document is used).
 4. Choose the file. When markers are found in row 1, the header row is set to 2 automatically and each column is matched to the master or detail table according to its marker. The mapping list shows "Master · field / Detail · field", and "Master key" columns get "Doc key" ticked.
 5. Review the mapping and click "Start import".
 
