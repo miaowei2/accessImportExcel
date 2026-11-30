@@ -8,6 +8,9 @@ Private Const lngADO_UNICODE_TEXT As Long = 202
 Private Const lngADO_UNICODE_LONG_TEXT As Long = 203
 Private Const lngADO_TIMESTAMP As Long = 135
 Private Const lngADO_EXECUTE_NO_RECORDS As Long = 128
+Private Const strMASTER_PREFIX As String = "M|"
+Private Const strDETAIL_PREFIX As String = "D|"
+Private Const strGROUP_SEPARATOR As String = "|EI|"
 Public Type typImportColumn
     strFieldName As String
     lngSourceColumnIndex As Long
@@ -17,6 +20,7 @@ Public Type typImportColumn
     bytScale As Byte
     strSqlType As String
     blnRequired As Boolean
+    strRole As String
 End Type
 Private mobjExcelApplication As Object
 Private mobjWorkbook As Object
@@ -26,6 +30,7 @@ Private mlngExcelDateOffset As Long
 Private mblnMappingReady As Boolean
 Private mobjServerConnections As Object
 Private mstrLanguage As String
+Private mblnDetailMode As Boolean
 
 Public Function EI_Language() As String
     If Len(mstrLanguage) = 0 Then
@@ -133,12 +138,50 @@ Public Function EI_MapFieldUsed(ByVal frmMap As Access.Form) As Boolean
         If rstMap!ColIndex <> frmMap!txtIndex Then
             If StrComp(CStr(Nz(rstMap!AccessField, "")), strFieldName, vbTextCompare) = 0 Then
                 EI_MapFieldUsed = True
-                MsgBox EI_Format(EI_Text("Target field ""{0}"" is already mapped to column {1}.", "目标字段“{0}”已映射到第 {1} 列。"), strFieldName, rstMap!ColLetter), vbExclamation, EI_Text("Field mapping", "字段映射")
+                MsgBox EI_Format(EI_Text("Target field ""{0}"" is already mapped to column {1}.", "目标字段“{0}”已映射到第 {1} 列。"), EI_FieldDisplay(strFieldName), rstMap!ColLetter), vbExclamation, EI_Text("Field mapping", "字段映射")
                 Exit Function
             End If
         End If
         rstMap.MoveNext
     Loop
+End Function
+
+' A document key can only be a master-table column.
+Public Function EI_MapFieldChanged(ByVal frmMap As Access.Form) As Boolean
+    frmMap!chkSkip = IsNull(frmMap!cboAccFld)
+    If Left$(CStr(Nz(frmMap!cboAccFld, "")), 2) <> strMASTER_PREFIX Then
+        frmMap!chkKey = False
+    End If
+    EI_MapFieldChanged = True
+End Function
+
+Public Function EI_IsDetailMode() As Boolean
+    EI_IsDetailMode = mblnDetailMode
+End Function
+
+Private Function EI_FieldDisplay(ByVal strMappedField As String) As String
+    If Left$(strMappedField, 2) = strMASTER_PREFIX Then
+        EI_FieldDisplay = EI_Text("Master", "主表") & " · " & Mid$(strMappedField, 3)
+    ElseIf Left$(strMappedField, 2) = strDETAIL_PREFIX Then
+        EI_FieldDisplay = EI_Text("Detail", "子表") & " · " & Mid$(strMappedField, 3)
+    Else
+        EI_FieldDisplay = strMappedField
+    End If
+End Function
+
+' Marker row above the header in a master-detail template.
+Private Function EI_MarkerRole(ByVal varValue As Variant) As String
+    Dim strMarker As String
+    If IsError(varValue) Or IsEmpty(varValue) Or IsNull(varValue) Then Exit Function
+    strMarker = LCase$(Replace(Replace(Replace(Trim$(CStr(varValue)), " ", ""), "（", "("), "）", ")"))
+    Select Case strMarker
+        Case "主表键", "主表(键)", "单据键", "masterkey", "master(key)", "key"
+            EI_MarkerRole = "KEY"
+        Case "主表", "表头", "master", "header"
+            EI_MarkerRole = "MASTER"
+        Case "子表", "明细", "detail", "line"
+            EI_MarkerRole = "DETAIL"
+    End Select
 End Function
 
 Private Function EI_Command(ByVal objConnection As Object, ByVal strSql As String) As Object
@@ -163,7 +206,7 @@ Private Sub EI_AddParameter(ByVal objCommand As Object, ByVal lngAdoDataType As 
     Else
         Set objParameter = objCommand.CreateParameter(, lngAdoDataType, 1)
     End If
-    If lngAdoDataType = lngADO_DECIMAL Then
+    If lngAdoDataType = lngADO_DECIMAL Or lngAdoDataType = 131 Then
         objParameter.Precision = bytParameterPrecision
         objParameter.NumericScale = bytParameterScale
     End If
@@ -435,10 +478,15 @@ Public Function EI_Load() As Boolean
     frmImport!cboTableName.RowSource = ""
     frmImport!cboSheetName.RowSource = ""
     frmImport!cboSheetName.Enabled = False
+    frmImport!cboDetailTable.RowSource = ""
+    frmImport!cboLinkField.RowSource = ""
+    mblnDetailMode = False
+    frmImport!sfrDetail.Form!chkKey.ColumnHidden = True
     For Each tdfTargetTable In dbsDatabase.TableDefs
         If Left$(tdfTargetTable.Name, 4) <> "MSys" And Left$(tdfTargetTable.Name, 5) <> "tblEI" And Left$(tdfTargetTable.Name, 4) <> "USys" And Left$(tdfTargetTable.Name, 1) <> "~" Then
             If (tdfTargetTable.Attributes And dbHiddenObject) = 0 Then
                 frmImport!cboTableName.AddItem """" & Replace(tdfTargetTable.Name, """", """""") & """"
+                frmImport!cboDetailTable.AddItem """" & Replace(tdfTargetTable.Name, """", """""") & """"
             End If
         End If
     Next
@@ -552,97 +600,241 @@ Private Function EI_HeaderRow(ByVal frmImport As Access.Form) As Long
     EI_HeaderRow = CLng(dblHeaderNumber)
 End Function
 
+Private Function EI_ListItem(ByVal strValue As String) As String
+    EI_ListItem = """" & Replace(strValue, """", """""") & """"
+End Function
+
+' Always returns a 1-based array, also for a single-cell range.
+Private Function EI_RowValues(ByVal objWorksheet As Object, ByVal lngRow As Long, ByVal lngLastColumn As Long) As Variant
+    Dim varRange As Variant
+    Dim varValues() As Variant
+    Dim lngColumnIndex As Long
+    varRange = objWorksheet.Range(objWorksheet.Cells(lngRow, 1), objWorksheet.Cells(lngRow, lngLastColumn)).Value2
+    ReDim varValues(1 To lngLastColumn)
+    If lngLastColumn = 1 Then
+        varValues(1) = varRange
+    Else
+        For lngColumnIndex = 1 To lngLastColumn
+            varValues(lngColumnIndex) = varRange(1, lngColumnIndex)
+        Next
+    End If
+    EI_RowValues = varValues
+End Function
+
+Private Function EI_RowHasMarkers(ByVal objWorksheet As Object, ByVal lngRow As Long, ByVal lngLastColumn As Long) As Boolean
+    Dim varValues As Variant
+    Dim lngColumnIndex As Long
+    varValues = EI_RowValues(objWorksheet, lngRow, lngLastColumn)
+    For lngColumnIndex = 1 To lngLastColumn
+        If Len(EI_MarkerRole(varValues(lngColumnIndex))) > 0 Then
+            EI_RowHasMarkers = True
+            Exit Function
+        End If
+    Next
+End Function
+
+Private Sub EI_RequireAccessTable(ByVal tdfTable As DAO.TableDef)
+    If (tdfTable.Attributes And dbAttachedODBC) <> 0 Or (Len(tdfTable.Connect) > 0 And Left$(tdfTable.Connect, 10) <> ";DATABASE=") Then
+        Err.Raise vbObjectError + 2150, , EI_Text("Master-detail import currently supports only local Access tables and linked Access back-end tables: ", "主子表导入目前只支持 Access 本地表及 Access 后端链接表：") & tdfTable.Name
+    End If
+End Sub
+
+Private Function EI_AutoNumberField(ByVal tdfTable As DAO.TableDef) As String
+    Dim fldField As DAO.Field
+    For Each fldField In tdfTable.Fields
+        If (fldField.Attributes And dbAutoIncrField) <> 0 Then
+            EI_AutoNumberField = fldField.Name
+            Exit Function
+        End If
+    Next
+    Err.Raise vbObjectError + 2151, , EI_Text("The master table must have an AutoNumber primary key: ", "主表必须使用自动编号主键：") & tdfTable.Name
+End Function
+
+' Lists Long Integer fields of the detail table that can hold the master AutoNumber.
+Private Sub EI_FillLinkFields(ByVal frmImport As Access.Form, ByVal dbsDatabase As DAO.Database)
+    Dim tdfMasterTable As DAO.TableDef
+    Dim tdfDetailTable As DAO.TableDef
+    Dim fldField As DAO.Field
+    Dim strMasterKeyField As String
+    Dim strCurrentLink As String
+    Dim strDefaultLink As String
+    Dim blnCurrentFound As Boolean
+    If StrComp(CStr(frmImport!cboTableName), CStr(frmImport!cboDetailTable), vbTextCompare) = 0 Then
+        Err.Raise vbObjectError + 2152, , EI_Text("The master table and the detail table must be different.", "主表和子表不能是同一张表。")
+    End If
+    Set tdfMasterTable = dbsDatabase.TableDefs(CStr(frmImport!cboTableName))
+    Set tdfDetailTable = dbsDatabase.TableDefs(CStr(frmImport!cboDetailTable))
+    EI_RequireAccessTable tdfMasterTable
+    EI_RequireAccessTable tdfDetailTable
+    strMasterKeyField = EI_AutoNumberField(tdfMasterTable)
+    strCurrentLink = CStr(Nz(frmImport!cboLinkField, ""))
+    frmImport!cboLinkField.RowSource = ""
+    For Each fldField In tdfDetailTable.Fields
+        If fldField.Type = dbLong And (fldField.Attributes And dbAutoIncrField) = 0 Then
+            frmImport!cboLinkField.AddItem EI_ListItem(fldField.Name)
+            If StrComp(fldField.Name, strCurrentLink, vbTextCompare) = 0 Then blnCurrentFound = True
+            If StrComp(fldField.Name, strMasterKeyField, vbTextCompare) = 0 Then strDefaultLink = fldField.Name
+        End If
+    Next
+    If frmImport!cboLinkField.ListCount = 0 Then
+        Err.Raise vbObjectError + 2153, , EI_Text("The detail table has no Long Integer field that can store the master AutoNumber.", "子表中没有可保存主表自动编号的长整型字段。")
+    End If
+    If blnCurrentFound Then
+        frmImport!cboLinkField = strCurrentLink
+    ElseIf Len(strDefaultLink) > 0 Then
+        frmImport!cboLinkField = strDefaultLink
+    Else
+        frmImport!cboLinkField = Null
+    End If
+End Sub
+
+Private Sub EI_AddFieldItems(ByVal frmMap As Access.Form, ByVal tdfTable As DAO.TableDef, ByVal objMetadata As Object, ByVal strPrefix As String, ByVal strExcludedField As String)
+    Dim fldField As DAO.Field
+    For Each fldField In tdfTable.Fields
+        If EI_MetadataAllows(objMetadata, fldField.Name) And StrComp(fldField.Name, strExcludedField, vbTextCompare) <> 0 Then
+            frmMap!cboAccFld.AddItem EI_ListItem(strPrefix & fldField.Name) & ";" & EI_ListItem(EI_FieldDisplay(strPrefix & fldField.Name)) & ";" & EI_ListItem(EI_Property(fldField, "Caption"))
+        End If
+    Next
+End Sub
+
+Private Function EI_MatchField(ByVal tdfTable As DAO.TableDef, ByVal objMetadata As Object, ByVal strHeaderText As String, ByVal strPrefix As String, ByVal strExcludedField As String, ByVal objUsedFields As Object) As String
+    Dim fldField As DAO.Field
+    For Each fldField In tdfTable.Fields
+        If EI_MetadataAllows(objMetadata, fldField.Name) And StrComp(fldField.Name, strExcludedField, vbTextCompare) <> 0 Then
+            If StrComp(strHeaderText, fldField.Name, vbTextCompare) = 0 Or StrComp(strHeaderText, EI_Property(fldField, "Caption"), vbTextCompare) = 0 Then
+                If Not objUsedFields.Exists(strPrefix & fldField.Name) Then
+                    EI_MatchField = strPrefix & fldField.Name
+                    objUsedFields.Add EI_MatchField, True
+                End If
+                Exit Function
+            End If
+        End If
+    Next
+End Function
+
 Public Function EI_Map() As Boolean
     On Error GoTo Failed
     Dim frmImport As Access.Form
+    Dim frmMap As Access.Form
     Dim dbsDatabase As DAO.Database
     Dim tdfTargetTable As DAO.TableDef
-    Dim fldField As DAO.Field
+    Dim tdfDetailTable As DAO.TableDef
     Dim objConnection As Object
     Dim objCommand As Object
     Dim objTargetConnection As Object
+    Dim objDetailConnection As Object
     Dim objTargetMetadata As Object
+    Dim objDetailMetadata As Object
     Dim objWorksheet As Object
     Dim varHeaders As Variant
+    Dim varMarkers As Variant
     Dim varValue As Variant
     Dim strHeaderText As String
     Dim strMatchedField As String
+    Dim strMasterPrefix As String
+    Dim strRole As String
+    Dim strLinkField As String
     Dim objUsedFields As Object
     Dim lngExcelRow As Long
     Dim lngLastRow As Long
     Dim lngLastColumn As Long
     Dim lngColumnIndex As Long
     Dim blnSqlServer As Boolean
+    Dim blnHasMarkers As Boolean
     Dim blnInTransaction As Boolean
     Dim strMessage As String
     Set frmImport = Forms(strIMPORT_FORM_NAME)
     If mblnImportBusy Then Exit Function
     mblnMappingReady = False
+    Set frmMap = frmImport!sfrDetail.Form
+    Set dbsDatabase = CurrentDb
+    mblnDetailMode = Len(Nz(frmImport!cboDetailTable, "")) > 0
+    frmMap!chkKey.ColumnHidden = Not mblnDetailMode
+    If mblnDetailMode Then
+        If Len(Nz(frmImport!cboTableName, "")) > 0 Then EI_FillLinkFields frmImport, dbsDatabase
+        strMasterPrefix = strMASTER_PREFIX
+    Else
+        frmImport!cboLinkField = Null
+        frmImport!cboLinkField.RowSource = ""
+    End If
     If mobjWorkbook Is Nothing Then Exit Function
     If Len(Nz(frmImport!cboTableName, "")) = 0 Or Len(Nz(frmImport!cboSheetName, "")) = 0 Then Exit Function
-    Set dbsDatabase = CurrentDb
     Set tdfTargetTable = dbsDatabase.TableDefs(CStr(frmImport!cboTableName))
     Set objTargetMetadata = EI_TargetMetadata(tdfTargetTable, objTargetConnection, blnSqlServer)
+    If mblnDetailMode Then
+        Set tdfDetailTable = dbsDatabase.TableDefs(CStr(frmImport!cboDetailTable))
+        Set objDetailMetadata = EI_TargetMetadata(tdfDetailTable, objDetailConnection, blnSqlServer)
+        strLinkField = CStr(Nz(frmImport!cboLinkField, ""))
+    End If
     Set objWorksheet = mobjWorkbook.Worksheets(CStr(frmImport!cboSheetName))
     lngExcelRow = EI_HeaderRow(frmImport)
     EI_Bounds objWorksheet, lngLastRow, lngLastColumn
+    ' A master-detail template has its marker row above the header row.
+    If mblnDetailMode And lngExcelRow = 1 And lngLastRow > 2 Then
+        If EI_RowHasMarkers(objWorksheet, 1, lngLastColumn) Then
+            lngExcelRow = 2
+            frmImport!txtHeaderRow = 2
+        End If
+    End If
     If lngExcelRow >= lngLastRow Then Err.Raise vbObjectError + 2105, , EI_Text("There is no data below the header row.", "标题行下方没有数据。")
-    If frmImport!sfrDetail.Form.Dirty Then frmImport!sfrDetail.Form.Dirty = False
+    If mblnDetailMode And lngExcelRow > 1 Then
+        varMarkers = EI_RowValues(objWorksheet, lngExcelRow - 1, lngLastColumn)
+        blnHasMarkers = True
+    End If
+    If frmMap.Dirty Then frmMap.Dirty = False
     Set objConnection = EI_LocalConnection()
     objConnection.BeginTrans
     blnInTransaction = True
     EI_Execute objConnection, "DELETE FROM tblEI_Map"
-    frmImport!sfrDetail.Form!cboAccFld.RowSource = ""
-    For Each fldField In tdfTargetTable.Fields
-        If EI_MetadataAllows(objTargetMetadata, fldField.Name) Then
-            ' Second column shows the field caption, as in the old import form.
-            frmImport!sfrDetail.Form!cboAccFld.AddItem """" & Replace(fldField.Name, """", """""") & """;""" & Replace(EI_Property(fldField, "Caption"), """", """""") & """"
-        End If
-    Next
-    varHeaders = objWorksheet.Range(objWorksheet.Cells(lngExcelRow, 1), objWorksheet.Cells(lngExcelRow, lngLastColumn)).Value2
+    frmMap!cboAccFld.RowSource = ""
+    EI_AddFieldItems frmMap, tdfTargetTable, objTargetMetadata, strMasterPrefix, ""
+    If mblnDetailMode Then EI_AddFieldItems frmMap, tdfDetailTable, objDetailMetadata, strDETAIL_PREFIX, strLinkField
+    varHeaders = EI_RowValues(objWorksheet, lngExcelRow, lngLastColumn)
     Set objUsedFields = CreateObject("Scripting.Dictionary")
     objUsedFields.CompareMode = vbTextCompare
-    Set objCommand = EI_Command(objConnection, "INSERT INTO tblEI_Map (ColIndex,ColLetter,ExcelField,AccessField,SkipColumn) VALUES (?,?,?,?,?)")
+    Set objCommand = EI_Command(objConnection, "INSERT INTO tblEI_Map (ColIndex,ColLetter,ExcelField,AccessField,SkipColumn,KeyColumn) VALUES (?,?,?,?,?,?)")
     EI_AddParameter objCommand, lngADO_INTEGER, 0
     EI_AddParameter objCommand, lngADO_UNICODE_TEXT, "", 8
     EI_AddParameter objCommand, lngADO_UNICODE_TEXT, "", 255
-    EI_AddParameter objCommand, lngADO_UNICODE_TEXT, Null, 64
+    EI_AddParameter objCommand, lngADO_UNICODE_TEXT, Null, 80
     EI_AddParameter objCommand, lngADO_INTEGER, -1
+    EI_AddParameter objCommand, lngADO_INTEGER, 0
     For lngColumnIndex = 1 To lngLastColumn
-        If lngLastColumn = 1 Then
-            varValue = varHeaders
-        Else
-            varValue = varHeaders(1, lngColumnIndex)
-        End If
+        varValue = varHeaders(lngColumnIndex)
         strHeaderText = ""
         If Not IsError(varValue) And Not IsEmpty(varValue) Then strHeaderText = Trim$(CStr(varValue))
+        strRole = ""
+        If blnHasMarkers Then strRole = EI_MarkerRole(varMarkers(lngColumnIndex))
         strMatchedField = ""
-        For Each fldField In tdfTargetTable.Fields
-            If EI_MetadataAllows(objTargetMetadata, fldField.Name) And Len(strHeaderText) > 0 Then
-                If StrComp(strHeaderText, fldField.Name, vbTextCompare) = 0 Or StrComp(strHeaderText, EI_Property(fldField, "Caption"), vbTextCompare) = 0 Then
-                    If Not objUsedFields.Exists(fldField.Name) Then
-                        strMatchedField = fldField.Name
-                        objUsedFields.Add strMatchedField, True
-                    End If
-                    Exit For
-                End If
+        If Len(strHeaderText) > 0 Then
+            If strRole <> "DETAIL" Then
+                strMatchedField = EI_MatchField(tdfTargetTable, objTargetMetadata, strHeaderText, strMasterPrefix, "", objUsedFields)
             End If
-        Next
+            If mblnDetailMode And Len(strMatchedField) = 0 And (strRole = "DETAIL" Or strRole = "") Then
+                strMatchedField = EI_MatchField(tdfDetailTable, objDetailMetadata, strHeaderText, strDETAIL_PREFIX, strLinkField, objUsedFields)
+            End If
+        End If
         objCommand.Parameters(0).Value = lngColumnIndex
         objCommand.Parameters(1).Value = EI_ColumnLetter(lngColumnIndex)
         objCommand.Parameters(2).Value = Left$(strHeaderText, 255)
         objCommand.Parameters(3).Value = Null
         If Len(strMatchedField) > 0 Then objCommand.Parameters(3).Value = strMatchedField
         objCommand.Parameters(4).Value = CLng(Len(strMatchedField) = 0)
+        objCommand.Parameters(5).Value = CLng(strRole = "KEY" And Left$(strMatchedField, 2) = strMASTER_PREFIX)
         objCommand.Execute , , lngADO_EXECUTE_NO_RECORDS
     Next
     objConnection.CommitTrans
     blnInTransaction = False
     EI_CloseConnection objConnection
     EI_CloseConnection objTargetConnection
+    EI_CloseConnection objDetailConnection
     EI_RefreshMapForm
     mblnMappingReady = True
-    EI_Status EI_Format(EI_Text("{0} data rows found. Confirm the mapping; unmatched columns are skipped.", "数据范围：{0} 行；请确认映射，未匹配的列默认跳过。"), lngLastRow - lngExcelRow)
+    strMessage = EI_Format(EI_Text("{0} data rows found. Confirm the mapping; unmatched columns are skipped.", "数据范围：{0} 行；请确认映射，未匹配的列默认跳过。"), lngLastRow - lngExcelRow)
+    If mblnDetailMode Then
+        strMessage = strMessage & " " & EI_Text("Master-detail: rows with the same document key become one master record; without a key, identical master columns are grouped.", "主子表：单据键相同的行合并为一条主表记录；未勾选单据键时按全部主表列分组。")
+    End If
+    EI_Status strMessage
     EI_Map = True
     Exit Function
 Failed:
@@ -651,11 +843,130 @@ Failed:
     If blnInTransaction Then objConnection.RollbackTrans
     EI_CloseConnection objConnection
     EI_CloseConnection objTargetConnection
+    EI_CloseConnection objDetailConnection
     MsgBox strMessage, vbExclamation, EI_Text("Field mapping", "生成字段映射")
     Exit Function
 CleanupFailed:
     MsgBox strMessage & vbCrLf & EI_Text("Releasing the connection also failed: ", "释放连接时又发生错误：") & Err.Description, vbExclamation, EI_Text("Field mapping", "生成字段映射")
 End Function
+
+Public Function EI_Template() As Boolean
+    On Error GoTo Failed
+    Dim frmImport As Access.Form
+    Dim dbsDatabase As DAO.Database
+    Dim tdfTargetTable As DAO.TableDef
+    Dim tdfDetailTable As DAO.TableDef
+    Dim objTargetConnection As Object
+    Dim objDetailConnection As Object
+    Dim objTargetMetadata As Object
+    Dim objDetailMetadata As Object
+    Dim objExcelApplication As Object
+    Dim objTemplateWorkbook As Object
+    Dim objWorksheet As Object
+    Dim strFileName As String
+    Dim strLinkField As String
+    Dim strMessage As String
+    Dim lngColumnIndex As Long
+    Dim blnSqlServer As Boolean
+    Dim blnDetailMode As Boolean
+    If mblnImportBusy Then Exit Function
+    Set frmImport = Forms(strIMPORT_FORM_NAME)
+    If Len(Nz(frmImport!cboTableName, "")) = 0 Then Err.Raise vbObjectError + 2154, , EI_Text("Select the target (master) table first.", "请先选择目标表（主表）。")
+    Set dbsDatabase = CurrentDb
+    Set tdfTargetTable = dbsDatabase.TableDefs(CStr(frmImport!cboTableName))
+    Set objTargetMetadata = EI_TargetMetadata(tdfTargetTable, objTargetConnection, blnSqlServer)
+    EI_CloseConnection objTargetConnection
+    blnDetailMode = Len(Nz(frmImport!cboDetailTable, "")) > 0
+    If blnDetailMode Then
+        EI_FillLinkFields frmImport, dbsDatabase
+        Set tdfDetailTable = dbsDatabase.TableDefs(CStr(frmImport!cboDetailTable))
+        Set objDetailMetadata = EI_TargetMetadata(tdfDetailTable, objDetailConnection, blnSqlServer)
+        EI_CloseConnection objDetailConnection
+        strLinkField = CStr(Nz(frmImport!cboLinkField, ""))
+    End If
+    With Application.FileDialog(2)
+        .Title = EI_Text("Save import template", "保存导入模板")
+        If blnDetailMode Then
+            .InitialFileName = tdfTargetTable.Name & "_" & tdfDetailTable.Name & "_" & EI_Text("ImportTemplate", "导入模板") & ".xlsx"
+        Else
+            .InitialFileName = tdfTargetTable.Name & "_" & EI_Text("ImportTemplate", "导入模板") & ".xlsx"
+        End If
+        If .Show = 0 Then Exit Function
+        strFileName = .SelectedItems(1)
+    End With
+    If LCase$(Right$(strFileName, 5)) <> ".xlsx" Then strFileName = strFileName & ".xlsx"
+    Set objExcelApplication = CreateObject("Excel.Application")
+    objExcelApplication.DisplayAlerts = False
+    Set objTemplateWorkbook = objExcelApplication.Workbooks.Add(-4167)
+    Set objWorksheet = objTemplateWorkbook.Worksheets(1)
+    If blnDetailMode Then
+        EI_TemplateFields objWorksheet, tdfTargetTable, objTargetMetadata, "MASTER", "", lngColumnIndex
+        EI_TemplateFields objWorksheet, tdfDetailTable, objDetailMetadata, "DETAIL", strLinkField, lngColumnIndex
+    Else
+        EI_TemplateFields objWorksheet, tdfTargetTable, objTargetMetadata, "", "", lngColumnIndex
+    End If
+    If lngColumnIndex = 0 Then Err.Raise vbObjectError + 2155, , EI_Text("The selected tables have no importable fields.", "所选表中没有可导入的字段。")
+    objWorksheet.Columns.AutoFit
+    objTemplateWorkbook.SaveAs strFileName, 51
+    objTemplateWorkbook.Close False
+    Set objTemplateWorkbook = Nothing
+    objExcelApplication.Quit
+    Set objExcelApplication = Nothing
+    strMessage = EI_Text("The import template was saved:", "导入模板已保存：") & vbCrLf & strFileName
+    If blnDetailMode Then
+        strMessage = strMessage & vbCrLf & vbCrLf & EI_Text("Row 1 marks each column as Master key / Master / Detail; row 2 is the header. Repeat the master values on every line of the same document.", "第 1 行标记“主表键 / 主表 / 子表”，第 2 行为标题；同一张单据的每一行都要重复填写主表列。")
+    End If
+    MsgBox strMessage, vbInformation, EI_Text("Import template", "导入模板")
+    EI_Template = True
+    Exit Function
+Failed:
+    strMessage = Err.Description
+    On Error Resume Next
+    If Not objTemplateWorkbook Is Nothing Then objTemplateWorkbook.Close False
+    If Not objExcelApplication Is Nothing Then objExcelApplication.Quit
+    On Error GoTo 0
+    MsgBox strMessage, vbExclamation, EI_Text("Import template", "导入模板")
+End Function
+
+Private Sub EI_TemplateFields(ByVal objWorksheet As Object, ByVal tdfTable As DAO.TableDef, ByVal objMetadata As Object, ByVal strRole As String, ByVal strExcludedField As String, ByRef lngColumnIndex As Long)
+    Dim fldField As DAO.Field
+    Dim strHeaderText As String
+    Dim lngHeaderRow As Long
+    Dim lngBackColor As Long
+    Dim blnFirstField As Boolean
+    lngHeaderRow = 1
+    If Len(strRole) > 0 Then lngHeaderRow = 2
+    lngBackColor = RGB(221, 235, 247)
+    If strRole = "DETAIL" Then lngBackColor = RGB(226, 239, 218)
+    blnFirstField = True
+    For Each fldField In tdfTable.Fields
+        If EI_MetadataAllows(objMetadata, fldField.Name) And StrComp(fldField.Name, strExcludedField, vbTextCompare) <> 0 Then
+            lngColumnIndex = lngColumnIndex + 1
+            strHeaderText = EI_Property(fldField, "Caption")
+            If Len(strHeaderText) = 0 Then strHeaderText = fldField.Name
+            ' Text columns keep leading zeros such as 00001.
+            If fldField.Type = dbText Or fldField.Type = dbMemo Then objWorksheet.Columns(lngColumnIndex).NumberFormat = "@"
+            If fldField.Type = dbDate Then objWorksheet.Columns(lngColumnIndex).NumberFormat = "yyyy-mm-dd"
+            objWorksheet.Cells(lngHeaderRow, lngColumnIndex).Value = strHeaderText
+            objWorksheet.Cells(lngHeaderRow, lngColumnIndex).Font.Bold = True
+            If fldField.Required Then objWorksheet.Cells(lngHeaderRow, lngColumnIndex).Font.Color = RGB(192, 0, 0)
+            If Len(strRole) > 0 Then
+                If strRole = "DETAIL" Then
+                    objWorksheet.Cells(1, lngColumnIndex).Value = EI_Text("Detail", "子表")
+                ElseIf blnFirstField Then
+                    objWorksheet.Cells(1, lngColumnIndex).Value = EI_Text("Master key", "主表键")
+                Else
+                    objWorksheet.Cells(1, lngColumnIndex).Value = EI_Text("Master", "主表")
+                End If
+                objWorksheet.Cells(1, lngColumnIndex).Font.Bold = True
+                objWorksheet.Range(objWorksheet.Cells(1, lngColumnIndex), objWorksheet.Cells(2, lngColumnIndex)).Interior.Color = lngBackColor
+            Else
+                objWorksheet.Cells(1, lngColumnIndex).Interior.Color = lngBackColor
+            End If
+            blnFirstField = False
+        End If
+    Next
+End Sub
 
 Private Function EI_CellText(ByVal varValue As Variant) As String
     If IsError(varValue) Then
@@ -835,7 +1146,11 @@ Private Function EI_StartBatch(ByVal objConnection As Object, ByVal frmImport As
     EI_AddParameter objCommand, lngADO_TIMESTAMP, Now()
     EI_AddParameter objCommand, lngADO_UNICODE_LONG_TEXT, CStr(frmImport!txtFileName)
     EI_AddParameter objCommand, lngADO_UNICODE_TEXT, CStr(frmImport!cboSheetName), 255
-    EI_AddParameter objCommand, lngADO_UNICODE_TEXT, CStr(frmImport!cboTableName), 64
+    If mblnDetailMode Then
+        EI_AddParameter objCommand, lngADO_UNICODE_TEXT, Left$(CStr(frmImport!cboTableName) & " / " & CStr(frmImport!cboDetailTable), 64), 64
+    Else
+        EI_AddParameter objCommand, lngADO_UNICODE_TEXT, CStr(frmImport!cboTableName), 64
+    End If
     EI_AddParameter objCommand, lngADO_UNICODE_TEXT, EI_Text("Running", "进行中"), 32
     objCommand.Execute , , lngADO_EXECUTE_NO_RECORDS
     Set rstData = objConnection.Execute("SELECT @@IDENTITY AS BatchID")
@@ -878,6 +1193,9 @@ Private Sub EI_SetBusy(ByVal blnBusy As Boolean)
     frmImport!cmdBrowse.Enabled = Not blnBusy
     frmImport!cboSheetName.Enabled = Not blnBusy And frmImport!cboSheetName.ListCount > 1
     frmImport!cboTableName.Enabled = Not blnBusy And Len(Nz(frmImport.OpenArgs, "")) = 0
+    frmImport!cboDetailTable.Enabled = Not blnBusy
+    frmImport!cboLinkField.Enabled = Not blnBusy
+    frmImport!cmdTemplate.Enabled = Not blnBusy
     frmImport!txtHeaderRow.Enabled = Not blnBusy
     frmImport!chkSkipInvalid.Enabled = Not blnBusy
     frmImport!cmdOK.Enabled = Not blnBusy
@@ -888,26 +1206,59 @@ Private Sub EI_SetBusy(ByVal blnBusy As Boolean)
     frmImport!cmdCancel.Caption = IIf(blnBusy, EI_Text("Cancel import", "取消导入"), EI_Text("Close", "关闭"))
 End Sub
 
-Private Sub EI_BuildColumns(ByVal varFieldMappings As Variant, ByVal objTargetMetadata As Object, ByRef udtColumns() As typImportColumn)
+Private Sub EI_BuildColumns(ByVal varFieldMappings As Variant, ByVal objTargetMetadata As Object, ByVal objDetailMetadata As Object, ByVal strLinkField As String, ByRef udtColumns() As typImportColumn)
     Dim objUsedFields As Object
     Dim objFieldInfo As Object
-    Dim varFieldKey As Variant
+    Dim objMetadata As Object
+    Dim strMappedField As String
     Dim strFieldName As String
+    Dim strRole As String
+    Dim strMasterPrefix As String
     Dim lngColumnIndex As Long
     Dim lngColumnCount As Long
+    Dim lngMasterColumns As Long
+    Dim lngDetailColumns As Long
     lngColumnCount = UBound(varFieldMappings, 2) + 1
     If lngColumnCount > 254 Then Err.Raise vbObjectError + 2106, , EI_Text("At most 254 columns can be mapped at once.", "一次最多映射 254 列。")
     ReDim udtColumns(1 To lngColumnCount)
     Set objUsedFields = CreateObject("Scripting.Dictionary")
     objUsedFields.CompareMode = vbTextCompare
+    If mblnDetailMode Then strMasterPrefix = strMASTER_PREFIX
     For lngColumnIndex = 1 To lngColumnCount
-        strFieldName = CStr(Nz(varFieldMappings(1, lngColumnIndex - 1), ""))
-        If Len(strFieldName) = 0 Then Err.Raise vbObjectError + 2116, , EI_Text("Every selected column must have a target field.", "选中的列必须指定目标字段。")
-        If Not EI_MetadataAllows(objTargetMetadata, strFieldName) Then Err.Raise vbObjectError + 2117, , EI_Text("This field cannot be imported or is generated by the database: ", "字段不支持导入或是数据库自动生成字段：") & strFieldName
-        If objUsedFields.Exists(strFieldName) Then Err.Raise vbObjectError + 2118, , EI_Text("A target field cannot be mapped more than once: ", "目标字段不能重复映射：") & strFieldName
-        objUsedFields.Add strFieldName, True
-        Set objFieldInfo = objTargetMetadata(strFieldName)
+        strMappedField = CStr(Nz(varFieldMappings(1, lngColumnIndex - 1), ""))
+        If Len(strMappedField) = 0 Then Err.Raise vbObjectError + 2116, , EI_Text("Every selected column must have a target field.", "选中的列必须指定目标字段。")
+        strFieldName = strMappedField
+        strRole = "MASTER"
+        Set objMetadata = objTargetMetadata
+        If mblnDetailMode Then
+            If Left$(strMappedField, 2) = strDETAIL_PREFIX Then
+                strRole = "DETAIL"
+                Set objMetadata = objDetailMetadata
+            ElseIf Left$(strMappedField, 2) <> strMASTER_PREFIX Then
+                Err.Raise vbObjectError + 2156, , EI_Text("The field mapping is out of date; rebuild it.", "字段映射已过期，请重新生成。")
+            End If
+            strFieldName = Mid$(strMappedField, 3)
+            If CBool(Nz(varFieldMappings(2, lngColumnIndex - 1), False)) Then
+                If strRole = "DETAIL" Then Err.Raise vbObjectError + 2157, , EI_Text("Only master columns can be document keys: ", "只有主表列可以设为单据键：") & strFieldName
+                strRole = "KEY"
+            End If
+            If strRole = "DETAIL" And StrComp(strFieldName, strLinkField, vbTextCompare) = 0 Then
+                Err.Raise vbObjectError + 2158, , EI_Text("The link field is filled automatically and cannot be mapped: ", "关联字段由系统自动填写，不能映射：") & strFieldName
+            End If
+        ElseIf Left$(strMappedField, 2) = strMASTER_PREFIX Or Left$(strMappedField, 2) = strDETAIL_PREFIX Then
+            Err.Raise vbObjectError + 2156, , EI_Text("The field mapping is out of date; rebuild it.", "字段映射已过期，请重新生成。")
+        End If
+        If Not EI_MetadataAllows(objMetadata, strFieldName) Then Err.Raise vbObjectError + 2117, , EI_Text("This field cannot be imported or is generated by the database: ", "字段不支持导入或是数据库自动生成字段：") & EI_FieldDisplay(strMappedField)
+        If objUsedFields.Exists(strMappedField) Then Err.Raise vbObjectError + 2118, , EI_Text("A target field cannot be mapped more than once: ", "目标字段不能重复映射：") & EI_FieldDisplay(strMappedField)
+        objUsedFields.Add strMappedField, True
+        If strRole = "DETAIL" Then
+            lngDetailColumns = lngDetailColumns + 1
+        Else
+            lngMasterColumns = lngMasterColumns + 1
+        End If
+        Set objFieldInfo = objMetadata(strFieldName)
         With udtColumns(lngColumnIndex)
+            .strRole = strRole
             .strFieldName = CStr(objFieldInfo("Name"))
             .lngSourceColumnIndex = CLng(varFieldMappings(0, lngColumnIndex - 1))
             If .lngSourceColumnIndex < 1 Or .lngSourceColumnIndex > 16384 Then Err.Raise vbObjectError + 2136, , EI_Text("Invalid source column number.", "源列号无效。")
@@ -919,13 +1270,317 @@ Private Sub EI_BuildColumns(ByVal varFieldMappings As Variant, ByVal objTargetMe
             .blnRequired = CBool(objFieldInfo("Required"))
         End With
     Next
-    For Each varFieldKey In objTargetMetadata.Keys
-        Set objFieldInfo = objTargetMetadata(varFieldKey)
-        If CBool(objFieldInfo("Writable")) And CBool(objFieldInfo("Required")) And Not CBool(objFieldInfo("Default")) Then
-            If Not objUsedFields.Exists(CStr(varFieldKey)) Then Err.Raise vbObjectError + 2119, , EI_Text("A required field without a default value is not mapped: ", "必填且没有默认值的字段未映射：") & CStr(varFieldKey)
+    EI_RequireMappedFields objTargetMetadata, objUsedFields, strMasterPrefix, ""
+    If mblnDetailMode Then
+        EI_RequireMappedFields objDetailMetadata, objUsedFields, strDETAIL_PREFIX, strLinkField
+        If lngMasterColumns = 0 Then Err.Raise vbObjectError + 2159, , EI_Text("Map at least one master column.", "至少需要映射一个主表列。")
+        If lngDetailColumns = 0 Then Err.Raise vbObjectError + 2160, , EI_Text("Map at least one detail column.", "至少需要映射一个子表列。")
+    End If
+End Sub
+
+Private Sub EI_RequireMappedFields(ByVal objMetadata As Object, ByVal objUsedFields As Object, ByVal strPrefix As String, ByVal strExcludedField As String)
+    Dim objFieldInfo As Object
+    Dim varFieldKey As Variant
+    For Each varFieldKey In objMetadata.Keys
+        Set objFieldInfo = objMetadata(varFieldKey)
+        If CBool(objFieldInfo("Writable")) And CBool(objFieldInfo("Required")) And Not CBool(objFieldInfo("Default")) And StrComp(CStr(varFieldKey), strExcludedField, vbTextCompare) <> 0 Then
+            If Not objUsedFields.Exists(strPrefix & CStr(varFieldKey)) Then Err.Raise vbObjectError + 2119, , EI_Text("A required field without a default value is not mapped: ", "必填且没有默认值的字段未映射：") & EI_FieldDisplay(strPrefix & CStr(varFieldKey))
         End If
     Next
 End Sub
+
+Private Function EI_HasKeyColumns(ByRef udtColumns() As typImportColumn) As Boolean
+    Dim lngColumnIndex As Long
+    For lngColumnIndex = 1 To UBound(udtColumns)
+        If udtColumns(lngColumnIndex).strRole = "KEY" Then
+            EI_HasKeyColumns = True
+            Exit Function
+        End If
+    Next
+End Function
+
+Private Function EI_TrimText(ByVal varValue As Variant) As String
+    EI_TrimText = Trim$(CStr(Nz(varValue, "")))
+End Function
+
+' Rows with the same key columns (or, without keys, the same master columns) form one document.
+Private Function EI_GroupKey(ByVal varStageRows As Variant, ByVal lngRowIndex As Long, ByRef udtColumns() As typImportColumn, ByVal blnHasKey As Boolean) As String
+    Dim lngColumnIndex As Long
+    Dim strRole As String
+    strRole = "MASTER"
+    If blnHasKey Then strRole = "KEY"
+    For lngColumnIndex = 1 To UBound(udtColumns)
+        If udtColumns(lngColumnIndex).strRole = strRole Then
+            EI_GroupKey = EI_GroupKey & strGROUP_SEPARATOR & EI_TrimText(varStageRows(lngColumnIndex, lngRowIndex))
+        End If
+    Next
+End Function
+
+Private Function EI_AccessParameterType(ByVal lngFieldType As Long) As Long
+    ' ACE OLE DB accepts adNumeric rather than adDecimal for Decimal parameters.
+    If lngFieldType = 20 Then
+        EI_AccessParameterType = 131
+    Else
+        EI_AccessParameterType = EI_AdoType(lngFieldType)
+    End If
+End Function
+
+Private Function EI_MasterExists(ByVal objConnection As Object, ByVal strMasterTable As String, ByVal varStageRows As Variant, ByVal lngRowIndex As Long, ByRef udtColumns() As typImportColumn) As Boolean
+    Dim objCommand As Object
+    Dim rstData As Object
+    Dim varValue As Variant
+    Dim strWhere As String
+    Dim lngColumnIndex As Long
+    Set objCommand = EI_Command(objConnection, "")
+    For lngColumnIndex = 1 To UBound(udtColumns)
+        If udtColumns(lngColumnIndex).strRole = "KEY" Then
+            If Len(strWhere) > 0 Then strWhere = strWhere & " AND "
+            varValue = EI_Convert(varStageRows(lngColumnIndex, lngRowIndex), udtColumns(lngColumnIndex).lngFieldType, mlngExcelDateOffset)
+            If IsNull(varValue) Then
+                strWhere = strWhere & EI_Q(udtColumns(lngColumnIndex).strFieldName) & " IS NULL"
+            Else
+                strWhere = strWhere & EI_Q(udtColumns(lngColumnIndex).strFieldName) & "=?"
+                EI_AddParameter objCommand, EI_AccessParameterType(udtColumns(lngColumnIndex).lngFieldType), varValue, udtColumns(lngColumnIndex).lngFieldSize, udtColumns(lngColumnIndex).bytPrecision, udtColumns(lngColumnIndex).bytScale
+            End If
+        End If
+    Next
+    objCommand.CommandText = "SELECT Count(*) AS N FROM " & EI_Q(strMasterTable) & " WHERE " & strWhere
+    Set rstData = objCommand.Execute()
+    EI_MasterExists = CLng(rstData!N) > 0
+    rstData.Close
+End Function
+
+' Document-level checks: consistent master values, empty keys, existing documents.
+' A document with any invalid row is rejected as a whole.
+Private Sub EI_ValidateDocuments(ByVal objConnection As Object, ByVal lngBatchID As Long, ByRef udtColumns() As typImportColumn, ByVal strMasterTable As String)
+    On Error GoTo Failed
+    Dim rstData As Object
+    Dim varStageRows As Variant
+    Dim strGroupKeys() As String
+    Dim objErrorRows As Object
+    Dim objFirstRows As Object
+    Dim objBadGroups As Object
+    Dim varGroupKey As Variant
+    Dim lngRowIndex As Long
+    Dim lngFirstRow As Long
+    Dim lngColumnIndex As Long
+    Dim lngExcelRow As Long
+    Dim lngErrorNumber As Long
+    Dim strMessage As String
+    Dim blnHasKey As Boolean
+    Dim blnInTransaction As Boolean
+    Set rstData = objConnection.Execute("SELECT * FROM tblEI_Stage ORDER BY EI_Row")
+    If rstData.EOF Then
+        rstData.Close
+        Exit Sub
+    End If
+    varStageRows = rstData.GetRows()
+    rstData.Close
+    Set objErrorRows = CreateObject("Scripting.Dictionary")
+    Set rstData = objConnection.Execute("SELECT DISTINCT ExcelRow FROM tblEI_Errors WHERE BatchID=" & lngBatchID & " AND ExcelRow>0")
+    Do Until rstData.EOF
+        objErrorRows(CLng(rstData!ExcelRow)) = True
+        rstData.MoveNext
+    Loop
+    rstData.Close
+    Set rstData = Nothing
+    Set objFirstRows = CreateObject("Scripting.Dictionary")
+    Set objBadGroups = CreateObject("Scripting.Dictionary")
+    blnHasKey = EI_HasKeyColumns(udtColumns)
+    ReDim strGroupKeys(0 To UBound(varStageRows, 2))
+    objConnection.BeginTrans
+    blnInTransaction = True
+    For lngRowIndex = 0 To UBound(varStageRows, 2)
+        If lngRowIndex Mod 500 = 0 Then EI_CheckCancel
+        lngExcelRow = CLng(varStageRows(0, lngRowIndex))
+        strGroupKeys(lngRowIndex) = EI_GroupKey(varStageRows, lngRowIndex, udtColumns, blnHasKey)
+        If Len(Replace(strGroupKeys(lngRowIndex), strGROUP_SEPARATOR, "")) = 0 Then
+            If blnHasKey Then
+                EI_LogError objConnection, lngBatchID, lngExcelRow, Null, Null, EI_Text("The document key is empty.", "单据键为空。")
+            Else
+                EI_LogError objConnection, lngBatchID, lngExcelRow, Null, Null, EI_Text("All master columns are empty.", "主表列全部为空。")
+            End If
+            objErrorRows(lngExcelRow) = True
+        ElseIf Not objFirstRows.Exists(strGroupKeys(lngRowIndex)) Then
+            objFirstRows.Add strGroupKeys(lngRowIndex), lngRowIndex
+        Else
+            lngFirstRow = objFirstRows(strGroupKeys(lngRowIndex))
+            For lngColumnIndex = 1 To UBound(udtColumns)
+                If udtColumns(lngColumnIndex).strRole = "MASTER" Then
+                    If StrComp(EI_TrimText(varStageRows(lngColumnIndex, lngRowIndex)), EI_TrimText(varStageRows(lngColumnIndex, lngFirstRow)), vbBinaryCompare) <> 0 Then
+                        EI_LogError objConnection, lngBatchID, lngExcelRow, udtColumns(lngColumnIndex).strFieldName, varStageRows(lngColumnIndex, lngRowIndex), EI_Format(EI_Text("Differs from the master value in row {0} of the same document.", "与同一单据第 {0} 行的主表值不一致。"), varStageRows(0, lngFirstRow))
+                        objErrorRows(lngExcelRow) = True
+                    End If
+                End If
+            Next
+        End If
+        If objErrorRows.Exists(lngExcelRow) Then objBadGroups(strGroupKeys(lngRowIndex)) = True
+    Next
+    If blnHasKey Then
+        For Each varGroupKey In objFirstRows.Keys
+            EI_CheckCancel
+            If Not objBadGroups.Exists(varGroupKey) Then
+                lngFirstRow = objFirstRows(varGroupKey)
+                If EI_MasterExists(objConnection, strMasterTable, varStageRows, lngFirstRow, udtColumns) Then
+                    lngExcelRow = CLng(varStageRows(0, lngFirstRow))
+                    EI_LogError objConnection, lngBatchID, lngExcelRow, Null, Mid$(Replace(CStr(varGroupKey), strGROUP_SEPARATOR, " / "), 4), EI_Text("A master record with this document key already exists.", "主表中已存在相同单据键的记录。")
+                    objErrorRows(lngExcelRow) = True
+                    objBadGroups(varGroupKey) = True
+                End If
+            End If
+        Next
+    End If
+    For lngRowIndex = 0 To UBound(varStageRows, 2)
+        lngExcelRow = CLng(varStageRows(0, lngRowIndex))
+        If objBadGroups.Exists(strGroupKeys(lngRowIndex)) And Not objErrorRows.Exists(lngExcelRow) Then
+            EI_LogError objConnection, lngBatchID, lngExcelRow, Null, Null, EI_Text("Another row of the same document has errors; the whole document was not imported.", "同一单据的其他行有错误，整张单据未导入。")
+        End If
+    Next
+    objConnection.CommitTrans
+    blnInTransaction = False
+    Exit Sub
+Failed:
+    lngErrorNumber = Err.Number
+    strMessage = Err.Description
+    On Error GoTo RecoveryFailed
+    If Not rstData Is Nothing Then
+        If rstData.State <> 0 Then rstData.Close
+    End If
+    If blnInTransaction Then objConnection.RollbackTrans
+    On Error GoTo 0
+    Err.Raise lngErrorNumber, "ExcelImport.Documents", strMessage
+RecoveryFailed:
+    Err.Raise lngErrorNumber, "ExcelImport.Documents", strMessage & EI_Text("; restoring the validation transaction failed: ", "；恢复校验事务失败：") & Err.Description
+End Sub
+
+Private Function EI_RejectedRows(ByVal objConnection As Object, ByVal lngBatchID As Long) As Long
+    Dim rstData As Object
+    Set rstData = objConnection.Execute("SELECT Count(*) AS N FROM tblEI_Stage AS s WHERE EXISTS (SELECT * FROM tblEI_Errors AS e WHERE e.BatchID=" & lngBatchID & " AND e.ExcelRow=s.EI_Row)")
+    EI_RejectedRows = CLng(rstData!N)
+    rstData.Close
+End Function
+
+' Typed stage for the detail table only, plus the generated master ID.
+Private Sub EI_CreateDetailStage(ByVal objConnection As Object, ByRef udtColumns() As typImportColumn)
+    Dim udtDetailColumns() As typImportColumn
+    Dim lngColumnIndex As Long
+    Dim lngDetailCount As Long
+    ReDim udtDetailColumns(1 To UBound(udtColumns))
+    For lngColumnIndex = 1 To UBound(udtColumns)
+        If udtColumns(lngColumnIndex).strRole = "DETAIL" Then
+            lngDetailCount = lngDetailCount + 1
+            udtDetailColumns(lngDetailCount) = udtColumns(lngColumnIndex)
+        End If
+    Next
+    ReDim Preserve udtDetailColumns(1 To lngDetailCount)
+    EI_CreateStageTable objConnection, udtDetailColumns, True
+    EI_Execute objConnection, "ALTER TABLE " & strTYPED_STAGE_TABLE_NAME & " ADD COLUMN EI_MasterID LONG"
+End Sub
+
+Private Function EI_DetailAppendSql(ByVal strDetailTable As String, ByVal strLinkField As String, ByRef udtColumns() As typImportColumn) As String
+    Dim strTargetFields As String
+    Dim strStageFields As String
+    Dim lngColumnIndex As Long
+    Dim lngDetailCount As Long
+    strTargetFields = EI_Q(strLinkField)
+    strStageFields = "EI_MasterID"
+    For lngColumnIndex = 1 To UBound(udtColumns)
+        If udtColumns(lngColumnIndex).strRole = "DETAIL" Then
+            lngDetailCount = lngDetailCount + 1
+            strTargetFields = strTargetFields & "," & EI_Q(udtColumns(lngColumnIndex).strFieldName)
+            strStageFields = strStageFields & ",T" & lngDetailCount
+        End If
+    Next
+    EI_DetailAppendSql = "INSERT INTO " & EI_Q(strDetailTable) & " (" & strTargetFields & ") SELECT " & strStageFields & " FROM " & strTYPED_STAGE_TABLE_NAME
+End Function
+
+' Runs inside the caller's import transaction: inserts one master row per document,
+' captures its AutoNumber and buffers the detail rows with that ID.
+Private Function EI_WriteDocuments(ByVal objConnection As Object, ByVal lngBatchID As Long, ByRef udtColumns() As typImportColumn, ByVal strMasterTable As String, ByVal strMasterKeyField As String) As Long
+    On Error GoTo Failed
+    Dim rstData As Object
+    Dim rstMaster As Object
+    Dim rstStageBuffer As Object
+    Dim objMasterIDs As Object
+    Dim varStageRows As Variant
+    Dim strGroupKey As String
+    Dim strMasterFields As String
+    Dim lngColumnIndex As Long
+    Dim lngRowIndex As Long
+    Dim lngStageColumn As Long
+    Dim lngWrittenRows As Long
+    Dim lngErrorNumber As Long
+    Dim strMessage As String
+    Dim blnHasKey As Boolean
+    blnHasKey = EI_HasKeyColumns(udtColumns)
+    strMasterFields = EI_Q(strMasterKeyField)
+    For lngColumnIndex = 1 To UBound(udtColumns)
+        If udtColumns(lngColumnIndex).strRole <> "DETAIL" Then strMasterFields = strMasterFields & "," & EI_Q(udtColumns(lngColumnIndex).strFieldName)
+    Next
+    Set objMasterIDs = CreateObject("Scripting.Dictionary")
+    Set rstMaster = CreateObject("ADODB.Recordset")
+    rstMaster.CursorLocation = 2
+    rstMaster.Open "SELECT " & strMasterFields & " FROM " & EI_Q(strMasterTable) & " WHERE 1=0", objConnection, 1, 3
+    Set rstData = EI_ValidRows(objConnection, lngBatchID)
+    Do Until rstData.EOF
+        EI_CheckCancel
+        varStageRows = rstData.GetRows(1000)
+        Set rstStageBuffer = EI_StageBuffer(objConnection, strTYPED_STAGE_TABLE_NAME)
+        For lngRowIndex = 0 To UBound(varStageRows, 2)
+            strGroupKey = EI_GroupKey(varStageRows, lngRowIndex, udtColumns, blnHasKey)
+            If Not objMasterIDs.Exists(strGroupKey) Then
+                rstMaster.AddNew
+                lngStageColumn = 0
+                For lngColumnIndex = 1 To UBound(udtColumns)
+                    If udtColumns(lngColumnIndex).strRole <> "DETAIL" Then
+                        lngStageColumn = lngStageColumn + 1
+                        rstMaster.Fields(lngStageColumn).Value = EI_Convert(varStageRows(lngColumnIndex, lngRowIndex), udtColumns(lngColumnIndex).lngFieldType, mlngExcelDateOffset)
+                    End If
+                Next
+                rstMaster.Update
+                objMasterIDs.Add strGroupKey, CLng(rstMaster.Fields(0).Value)
+            End If
+            rstStageBuffer.AddNew
+            rstStageBuffer.Fields(0).Value = CLng(varStageRows(0, lngRowIndex))
+            lngStageColumn = 0
+            For lngColumnIndex = 1 To UBound(udtColumns)
+                If udtColumns(lngColumnIndex).strRole = "DETAIL" Then
+                    lngStageColumn = lngStageColumn + 1
+                    rstStageBuffer.Fields(lngStageColumn).Value = EI_Convert(varStageRows(lngColumnIndex, lngRowIndex), udtColumns(lngColumnIndex).lngFieldType, mlngExcelDateOffset)
+                End If
+            Next
+            rstStageBuffer.Fields("EI_MasterID").Value = objMasterIDs(strGroupKey)
+            rstStageBuffer.Update
+            lngWrittenRows = lngWrittenRows + 1
+        Next
+        rstStageBuffer.UpdateBatch 3
+        rstStageBuffer.Close
+        Set rstStageBuffer = Nothing
+        EI_Status EI_Format(EI_Text("Writing documents: {0} masters; {1} detail rows staged", "正在写入单据：主表 {0} 张；子表暂存 {1} 行"), objMasterIDs.Count, lngWrittenRows)
+    Loop
+    rstData.Close
+    rstMaster.Close
+    EI_WriteDocuments = objMasterIDs.Count
+    Exit Function
+Failed:
+    lngErrorNumber = Err.Number
+    strMessage = Err.Description
+    On Error Resume Next
+    If Not rstData Is Nothing Then
+        If rstData.State <> 0 Then rstData.Close
+    End If
+    If Not rstStageBuffer Is Nothing Then
+        If rstStageBuffer.State <> 0 Then rstStageBuffer.Close
+    End If
+    If Not rstMaster Is Nothing Then
+        If rstMaster.State <> 0 Then
+            rstMaster.CancelUpdate
+            rstMaster.Close
+        End If
+    End If
+    On Error GoTo 0
+    Err.Raise lngErrorNumber, "ExcelImport.Documents", strMessage
+End Function
 
 Private Function EI_ValidateStage(ByVal objConnection As Object, ByVal lngBatchID As Long, ByRef udtColumns() As typImportColumn) As Long
     On Error GoTo Failed
@@ -1137,9 +1792,16 @@ Public Function EI_Run(Optional ByVal blnSilent As Boolean = False) As Boolean
     On Error GoTo Failed
     Dim dbsDatabase As DAO.Database
     Dim tdfTargetTable As DAO.TableDef
+    Dim tdfDetailTable As DAO.TableDef
     Dim objLocalConnection As Object
     Dim objTargetConnection As Object
+    Dim objDetailConnection As Object
     Dim objTargetMetadata As Object
+    Dim objDetailMetadata As Object
+    Dim strLinkField As String
+    Dim strMasterKeyField As String
+    Dim lngMasterRows As Long
+    Dim blnDetailSqlServer As Boolean
     Dim rstData As Object
     Dim varFieldMappings As Variant
     Dim varAffectedRows As Variant
@@ -1175,12 +1837,23 @@ Public Function EI_Run(Optional ByVal blnSilent As Boolean = False) As Boolean
     Set tdfTargetTable = dbsDatabase.TableDefs(CStr(Nz(frmImport!cboTableName, "")))
     Set objLocalConnection = EI_LocalConnection()
     Set objTargetMetadata = EI_TargetMetadata(tdfTargetTable, objTargetConnection, blnSqlServer)
-    Set rstData = objLocalConnection.Execute("SELECT ColIndex,AccessField FROM tblEI_Map WHERE SkipColumn=False ORDER BY ColIndex")
+    If mblnDetailMode Then
+        EI_RequireAccessTable tdfTargetTable
+        strMasterKeyField = EI_AutoNumberField(tdfTargetTable)
+        Set tdfDetailTable = dbsDatabase.TableDefs(CStr(Nz(frmImport!cboDetailTable, "")))
+        EI_RequireAccessTable tdfDetailTable
+        Set objDetailMetadata = EI_TargetMetadata(tdfDetailTable, objDetailConnection, blnDetailSqlServer)
+        EI_CloseConnection objDetailConnection
+        strLinkField = CStr(Nz(frmImport!cboLinkField, ""))
+        If Len(strLinkField) = 0 Then Err.Raise vbObjectError + 2161, , EI_Text("Select the detail link field.", "请选择子表关联字段。")
+        If Not objDetailMetadata.Exists(strLinkField) Then Err.Raise vbObjectError + 2161, , EI_Text("The detail link field cannot be written: ", "子表关联字段不可写入：") & strLinkField
+    End If
+    Set rstData = objLocalConnection.Execute("SELECT ColIndex,AccessField,KeyColumn FROM tblEI_Map WHERE SkipColumn=False ORDER BY ColIndex")
     If rstData.EOF Then Err.Raise vbObjectError + 2115, , EI_Text("Select at least one column to import.", "至少需要选择一列。")
     varFieldMappings = rstData.GetRows()
     rstData.Close
     Set rstData = Nothing
-    EI_BuildColumns varFieldMappings, objTargetMetadata, udtColumns
+    EI_BuildColumns varFieldMappings, objTargetMetadata, objDetailMetadata, strLinkField, udtColumns
     If Not blnSqlServer Then EI_CloseConnection objTargetConnection
     lngHeaderRow = EI_HeaderRow(frmImport)
     Set objWorksheet = mobjWorkbook.Worksheets(CStr(frmImport!cboSheetName))
@@ -1195,6 +1868,10 @@ Public Function EI_Run(Optional ByVal blnSilent As Boolean = False) As Boolean
     rstData.Close
     Set rstData = Nothing
     lngRejectedRows = EI_ValidateStage(objLocalConnection, lngBatchID, udtColumns)
+    If mblnDetailMode Then
+        EI_ValidateDocuments objLocalConnection, lngBatchID, udtColumns, tdfTargetTable.Name
+        lngRejectedRows = EI_RejectedRows(objLocalConnection, lngBatchID)
+    End If
     For lngColumnIndex = 1 To UBound(udtColumns)
         If lngColumnIndex > 1 Then
             strTargetFields = strTargetFields & ","
@@ -1208,7 +1885,10 @@ Public Function EI_Run(Optional ByVal blnSilent As Boolean = False) As Boolean
         strMessage = EI_Format(EI_Text("{0} rows failed validation; nothing was written to the target table. See Error details.", "有 {0} 行未通过校验；目标表未写入任何数据。请查看错误明细。"), lngRejectedRows)
     Else
         EI_CheckCancel
-        If Not blnSqlServer Then
+        If mblnDetailMode Then
+            EI_CreateDetailStage objLocalConnection, udtColumns
+            Set objTargetConnection = objLocalConnection
+        ElseIf Not blnSqlServer Then
             EI_WriteTypedStage objLocalConnection, lngBatchID, udtColumns
             ' ACE must read the newly created staging table on its creating connection.
             Set objTargetConnection = objLocalConnection
@@ -1216,7 +1896,12 @@ Public Function EI_Run(Optional ByVal blnSilent As Boolean = False) As Boolean
         EI_CheckCancel
         objTargetConnection.BeginTrans
         blnInTransaction = True
-        If blnSqlServer Then
+        If mblnDetailMode Then
+            lngMasterRows = EI_WriteDocuments(objTargetConnection, lngBatchID, udtColumns, tdfTargetTable.Name, strMasterKeyField)
+            EI_Status EI_Text("Appending detail rows in one ADO batch; this step cannot be cancelled...", "正在通过 ADO 批量追加子表；此步骤结束前无法取消...")
+            objTargetConnection.Execute EI_DetailAppendSql(tdfDetailTable.Name, strLinkField, udtColumns), varAffectedRows, lngADO_EXECUTE_NO_RECORDS
+            lngImportedRows = CLng(varAffectedRows)
+        ElseIf blnSqlServer Then
             EI_ServerUpload objLocalConnection, objTargetConnection, lngBatchID, udtColumns
             EI_CheckCancel
             EI_Status EI_Text("Appending on SQL Server in one batch; this step cannot be cancelled...", "正在 SQL Server 上执行批量追加；此步骤结束前无法取消...")
@@ -1234,7 +1919,11 @@ Public Function EI_Run(Optional ByVal blnSilent As Boolean = False) As Boolean
         blnInTransaction = False
         blnCompleted = True
         strStatus = EI_Text("Completed", "完成")
-        strMessage = EI_Format(EI_Text("Appended {0} rows; skipped {1} rows. Batch: {2}. Elapsed: {3} s.", "批量追加 {0} 行；跳过 {1} 行。批次：{2}。用时 {3} 秒。"), lngImportedRows, lngRejectedRows, lngBatchID, Format$(Timer() - sngStartTime, "0.00"))
+        If mblnDetailMode Then
+            strMessage = EI_Format(EI_Text("Appended {0} master records and {1} detail rows; skipped {2} rows. Batch: {3}. Elapsed: {4} s.", "已追加主表 {0} 张单据、子表 {1} 行；跳过 {2} 行。批次：{3}。用时 {4} 秒。"), lngMasterRows, lngImportedRows, lngRejectedRows, lngBatchID, Format$(Timer() - sngStartTime, "0.00"))
+        Else
+            strMessage = EI_Format(EI_Text("Appended {0} rows; skipped {1} rows. Batch: {2}. Elapsed: {3} s.", "批量追加 {0} 行；跳过 {1} 行。批次：{2}。用时 {3} 秒。"), lngImportedRows, lngRejectedRows, lngBatchID, Format$(Timer() - sngStartTime, "0.00"))
+        End If
     End If
     EI_FinishBatch objLocalConnection, lngBatchID, strStatus, lngSourceRows, lngImportedRows, lngRejectedRows, strMessage
     EI_DropStage objLocalConnection

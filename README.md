@@ -32,6 +32,8 @@
 - 目标追加在一个数据库事务内完成，失败整批回滚。
 - 导入过程可取消；界面提示支持中英文切换。
 - 不依赖 Excel 驱动猜测列类型，文本编号、长备注、引号、换行等内容原样保留。
+- **主子表导入**：一张 Excel 同时导入单据主表和明细子表（如销售订单），自动按单据分组、回填主表自动编号到子表关联字段。
+- **生成导入模板**：按目标表（及子表）结构一键生成 Excel 模板，主表 / 子表列用标记行和颜色区分。
 
 ### 文件
 
@@ -72,7 +74,7 @@ CreateExcelImportForm
 | `tblEI_Batches` | 批次记录 |
 | `tblEI_Errors` | 错误明细 |
 
-重复执行会重建并覆盖四个窗体（需先关闭它们），不会删除业务表和导入历史。如需自定义窗体，请先另存备份。
+重复执行会重建并覆盖四个窗体（需先关闭它们），不会删除业务表和导入历史。如需自定义窗体，请先另存备份。从旧版本升级时，导入新模块后需重新执行一次 `CreateExcelImportForm`（会自动升级 `tblEI_Map`）。
 
 只创建而不打开：
 
@@ -94,6 +96,43 @@ DoCmd.OpenForm "frmExcelImport", , , , , , "客户"        ' 预设并锁定目�
 4. 在字段映射表中检查或调整“目标字段”，不需要导入的列勾选“跳过”。目标字段不允许重复映射。
 5. 需要时勾选“跳过校验失败的行”，点击“开始导入”。
 6. 导入结束后查看提示；如有错误，可打开错误明细和导入历史。
+
+### 主子表导入
+
+适用于“一张 Excel、每行一条明细、主表信息逐行重复”的单据数据，例如销售订单：
+
+| 主表键 | 主表 | 主表 | 子表 | 子表 | 子表 |
+| --- | --- | --- | --- | --- | --- |
+| **销售订单号** | **日期** | **业务员** | **物料代码** | **物料名称** | **数量** |
+| SO1 | 2026-01-05 | 张三 | A01 | 螺丝 | 10 |
+| SO1 | 2026-01-05 | 张三 | A02 | 螺母 | 20 |
+| SO2 | 2026-01-06 | 李四 | B01 | 垫片 | 5 |
+
+导入后主表 2 条、子表 3 条，子表关联字段自动填入对应主表的自动编号。
+
+**表结构要求：**
+
+- 主表必须有**自动编号主键**（如 `OrderID`）。
+- 子表需有一个**长整型**字段保存主表 ID（如 `OrderID`）；同名字段会被自动选为关联字段。
+- 主表、子表均须是 Access 本地表或 Access 后端链接表（主子表模式暂不支持 SQL Server）。
+
+**操作步骤：**
+
+1. 选择“目标表”（主表）和“子表（可选）”，确认“关联字段”。
+2. 点击“生成模板”，得到带标记行的 Excel 模板：第 1 行为“主表键 / 主表 / 子表”，第 2 行为标题（优先使用字段 Caption），主表列浅蓝、子表列浅绿，必填字段标题为红色，文本列预设为文本格式。
+3. 按模板填写数据：同一张单据的每一行都要重复填写主表列。
+4. 选择该 Excel 文件。识别到第 1 行的标记后，标题行自动设为第 2 行，并按标记把列匹配到主表或子表字段；映射下拉框显示为“主表 · 字段 / 子表 · 字段”，标记为“主表键”的列自动勾选“单据键”。
+5. 检查映射后点击“开始导入”。
+
+不使用模板时也可以：标题行设为 1，系统先在主表、再在子表中按字段名 / Caption 匹配，然后在映射表中手动调整并勾选“单据键”。标记行可识别 `主表键`、`单据键`、`主表`、`表头`、`子表`、`明细` 及英文 `Master key`、`Master`、`Header`、`Detail`、`Line`。
+
+**分组与校验规则：**
+
+- 单据键（可多列）相同的行合并为一张单据；未勾选单据键时，按全部主表列的值分组。
+- 同一单据各行的主表列必须一致，否则报“与同一单据第 N 行的主表值不一致”。
+- 单据键为空、或主表中已存在相同单据键的记录，整张单据报错，防止重复导入。
+- 任一行校验失败时，**整张单据**都不导入（其他行记“同一单据的其他行有错误”），不会出现半张单据。
+- 主表与子表在同一个事务中写入：主表逐张单据插入以取得自动编号，子表通过类型化暂存表一条 `INSERT INTO … SELECT` 批量追加；任何约束错误整批回滚。
 
 ### 中英文切换
 
@@ -167,7 +206,7 @@ EI_SetSqlServerConnection "客户", "Provider=MSOLEDBSQL;Data Source=YOUR_SERVER
 
 ### 限制
 
-- 支持本地 Access 表、Access 后端链接表和 SQL Server ODBC 链接的用户表；不支持其他 ODBC 数据库、SQL Server 视图、跨库 / 四段表名及 Excel 等异构链接目标。
+- 支持本地 Access 表、Access 后端链接表和 SQL Server ODBC 链接的用户表；不支持其他 ODBC 数据库、SQL Server 视图、跨库 / 四段表名及 Excel 等异构链接目标。主子表模式只支持 Access 表。
 - 一次最多映射 254 列。
 - 多人使用时每人需要独立的前端文件，不要共用同一前端中的映射 / 暂存表。
 - 大批量导入会增长 Access 文件，请预留磁盘空间，必要时压缩修复。
@@ -221,6 +260,8 @@ Chinese UI (Excel file chosen and fields mapped):
 - The append runs in a single database transaction and is rolled back as a whole on failure.
 - Cancelable import; UI messages can be switched between English and Chinese.
 - No column-type guessing by an Excel driver; text IDs, long memos, quotes and line breaks are preserved as-is.
+- **Master-detail import**: one Excel sheet fills both a document header table and its line table (e.g. sales orders); rows are grouped into documents and the master AutoNumber is written to the detail link field.
+- **Import templates**: generate an Excel template from the target (and detail) table structure; master and detail columns are distinguished by a marker row and colors.
 
 ### Files
 
@@ -261,7 +302,7 @@ The following objects are created:
 | `tblEI_Batches` | Batch records |
 | `tblEI_Errors` | Error details |
 
-Running it again rebuilds and overwrites the four forms (close them first); business tables and import history are not touched. Save a copy first if you customize the forms.
+Running it again rebuilds and overwrites the four forms (close them first); business tables and import history are not touched. Save a copy first if you customize the forms. When upgrading from an older version, run `CreateExcelImportForm` once after importing the new modules (it upgrades `tblEI_Map` automatically).
 
 Create without opening:
 
@@ -283,6 +324,43 @@ DoCmd.OpenForm "frmExcelImport", , , , , , "Customers"   ' preset and lock the t
 4. Review or adjust the "target field" of each column in the mapping grid; tick "Skip" for columns you do not want. A target field cannot be mapped twice.
 5. Optionally tick "skip rows that fail validation", then click "Start import".
 6. Read the completion message; open the error details and import history if needed.
+
+### Master-detail import
+
+For document data where each Excel row is one line and the header values repeat on every line, for example sales orders:
+
+| Master key | Master | Master | Detail | Detail | Detail |
+| --- | --- | --- | --- | --- | --- |
+| **Order No** | **Date** | **Sales rep** | **Item code** | **Item name** | **Qty** |
+| SO1 | 2026-01-05 | Zhang | A01 | Screw | 10 |
+| SO1 | 2026-01-05 | Zhang | A02 | Nut | 20 |
+| SO2 | 2026-01-06 | Li | B01 | Washer | 5 |
+
+The result is 2 master rows and 3 detail rows; the detail link field receives the AutoNumber of its master row.
+
+**Table requirements:**
+
+- The master table must have an **AutoNumber primary key** (e.g. `OrderID`).
+- The detail table needs a **Long Integer** field for the master ID (e.g. `OrderID`); a field with the same name is selected automatically.
+- Both tables must be local Access tables or linked Access back-end tables (SQL Server is not supported in this mode yet).
+
+**Steps:**
+
+1. Choose the target (master) table and the detail table, and confirm the link field.
+2. Click "Create template" to save an Excel template. Row 1 holds the markers "Master key / Master / Detail", row 2 holds the headers (field Caption when available). Master columns are light blue, detail columns light green, required headers are red, and text columns are preformatted as text.
+3. Fill in the data, repeating the master columns on every line of the same document.
+4. Choose the file. When markers are found in row 1, the header row is set to 2 automatically and each column is matched to the master or detail table according to its marker. The mapping list shows "Master · field / Detail · field", and "Master key" columns get "Doc key" ticked.
+5. Review the mapping and click "Start import".
+
+Without a template, keep header row 1: columns are matched against the master table first, then the detail table, by field name or Caption; adjust the mapping and tick "Doc key" manually. Recognized markers: `Master key`, `Key`, `Master`, `Header`, `Detail`, `Line`, and the Chinese `主表键`, `单据键`, `主表`, `表头`, `子表`, `明细`.
+
+**Grouping and validation:**
+
+- Rows with the same document key (one or more columns) form one document; without a key, rows are grouped by all master columns.
+- All lines of a document must have identical master values; otherwise "differs from the master value in row N" is reported.
+- An empty key, or a key that already exists in the master table, rejects the document, preventing duplicate imports.
+- If any line fails validation, the **whole document** is rejected (the other lines are logged as "another row of the same document has errors"); partial documents are never written.
+- Master and detail rows are written in one transaction: master rows are inserted per document to obtain the AutoNumber, then detail rows are appended by one `INSERT INTO … SELECT` from a typed staging table. Any constraint error rolls back the whole batch.
 
 ### Language switch
 
@@ -356,7 +434,7 @@ The connection string is kept only in memory for the current VBA session and is 
 
 ### Limitations
 
-- Supported targets: local Access tables, linked Access back-end tables, and SQL Server user tables linked through ODBC. Other ODBC databases, SQL Server views, cross-database / four-part names, and heterogeneous links such as Excel are not supported.
+- Supported targets: local Access tables, linked Access back-end tables, and SQL Server user tables linked through ODBC. Other ODBC databases, SQL Server views, cross-database / four-part names, and heterogeneous links such as Excel are not supported. Master-detail mode supports Access tables only.
 - At most 254 columns can be mapped per import.
 - Each user needs a separate front-end file; do not share the mapping / staging tables of one front end.
 - Large imports grow the Access file; reserve disk space and compact & repair when needed.

@@ -38,17 +38,21 @@ Public Function EI_Caption(ByVal strControlName As String) As String
         Case "frmExcelImportErrors": EI_Caption = EI_Text("Batch error details (ExcelRow = 0 means a batch-level error)", "本批次错误明细（ExcelRow=0 表示整批错误）")
         Case "frmExcelImportHistory": EI_Caption = EI_Text("Excel import history", "Excel 导入历史")
         Case "lblTitle": EI_Caption = EI_Text("Excel Data Import", "通用 Excel 数据导入")
-        Case "lblHelp": EI_Caption = EI_Text("Select source → confirm field mapping → validate and append in batches", "选择数据源 → 确认字段映射 → 校验并批量追加")
+        Case "lblHelp": EI_Caption = EI_Text("Select source → confirm field mapping → validate and append in batches; optionally choose a detail table for master-detail documents", "选择数据源 → 确认字段映射 → 校验并批量追加；选择子表即可按主子单据导入")
         Case "lblSourceTitle": EI_Caption = EI_Text("Data source", "数据源设置")
         Case "lblReadOnly": EI_Caption = EI_Text("The source file is opened read-only", "只读打开源文件，不修改原始数据")
         Case "lblTable": EI_Caption = EI_Text("Target table", "目标表")
+        Case "lblDetail": EI_Caption = EI_Text("Detail table", "子表(可选)")
+        Case "lblLink": EI_Caption = EI_Text("Link field", "关联字段")
+        Case "cmdTemplate": EI_Caption = EI_Text("Create template", "生成模板")
+        Case "lblKeyColumn": EI_Caption = EI_Text("Doc key", "单据键")
         Case "lblSheet": EI_Caption = EI_Text("Worksheet", "工作表")
         Case "lblFile": EI_Caption = EI_Text("Excel file", "Excel 文件")
         Case "cmdBrowse": EI_Caption = EI_Text("Choose Excel file", "选择 Excel 文件")
         Case "lblHeader": EI_Caption = EI_Text("Header row", "标题行")
         Case "lblHeaderHelp": EI_Caption = EI_Text("Default is row 1; the data starts below the header row", "默认第 1 行；标题行下方为待导入数据")
         Case "lblMap": EI_Caption = EI_Text("Field mapping", "字段映射")
-        Case "lblMapHelp": EI_Caption = EI_Text("Check ""Skip"" to exclude a column; empty cells are imported as Null", "勾选“跳过”则不导入该列；空值按 Null 处理")
+        Case "lblMapHelp": EI_Caption = EI_Text("Check ""Skip"" to exclude a column; in master-detail mode tick ""Doc key"" on the master columns that identify a document", "勾选“跳过”则不导入该列；主子表模式下在区分单据的主表列上勾选“单据键”")
         Case "lblSkip": EI_Caption = EI_Text("Skip rows that fail validation (unique index and other constraint errors still roll back the whole batch)", "跳过校验失败的行（唯一索引等约束错误仍整批回滚）")
         Case "lblStatus": EI_Caption = EI_Text("Ready", "准备就绪")
         Case "cmdErrors": EI_Caption = EI_Text("Error details", "错误明细")
@@ -127,8 +131,12 @@ Public Sub EI_Install()
     Dim lngErrorNumber As Long
     Dim strMessage As String
     Set objConnection = EI_LocalConnection()
+    ' The mapping table holds transient data; recreate it when it predates master-detail support.
+    If EI_TableExists(objConnection, strMAP_TABLE_NAME) Then
+        If Not EI_ColumnExists(objConnection, strMAP_TABLE_NAME, "KeyColumn") Then EI_Execute objConnection, "DROP TABLE tblEI_Map"
+    End If
     If Not EI_TableExists(objConnection, strMAP_TABLE_NAME) Then
-        EI_Execute objConnection, "CREATE TABLE tblEI_Map (ColIndex LONG CONSTRAINT PK_EI_Map PRIMARY KEY, ColLetter TEXT(8), ExcelField TEXT(255), AccessField TEXT(64), SkipColumn YESNO)"
+        EI_Execute objConnection, "CREATE TABLE tblEI_Map (ColIndex LONG CONSTRAINT PK_EI_Map PRIMARY KEY, ColLetter TEXT(8), ExcelField TEXT(255), AccessField TEXT(80), SkipColumn YESNO, KeyColumn YESNO)"
     End If
     If Not EI_TableExists(objConnection, strBATCH_TABLE_NAME) Then
         EI_Execute objConnection, "CREATE TABLE tblEI_Batches (BatchID COUNTER CONSTRAINT PK_EI_Batches PRIMARY KEY, StartedAt DATETIME, FinishedAt DATETIME, FileName LONGTEXT, SheetName TEXT(255), TargetTable TEXT(64), SourceRows LONG, ImportedRows LONG, RejectedRows LONG, Status TEXT(32), Details LONGTEXT)"
@@ -157,6 +165,13 @@ Public Function EI_TableExists(ByVal objConnection As Object, ByVal strTableName
     rstData.Close
 End Function
 
+Public Function EI_ColumnExists(ByVal objConnection As Object, ByVal strTableName As String, ByVal strColumnName As String) As Boolean
+    Dim rstData As Object
+    Set rstData = objConnection.OpenSchema(4, Array(Empty, Empty, strTableName, strColumnName))
+    EI_ColumnExists = Not rstData.EOF
+    rstData.Close
+End Function
+
 Public Sub EI_RequireImportTables(ByVal objConnection As Object)
     Dim varTableName As Variant
     For Each varTableName In Array(strMAP_TABLE_NAME, strBATCH_TABLE_NAME, strERROR_TABLE_NAME)
@@ -164,6 +179,9 @@ Public Sub EI_RequireImportTables(ByVal objConnection As Object)
             Err.Raise vbObjectError + 2141, "ExcelImport.Setup", EI_Format(EI_Text("Import setup table {0} is missing. Run EI_Install or CreateExcelImportForm from the form generator module first.", "缺少导入配置表：{0}。请先运行窗体生成模块中的 EI_Install 或 CreateExcelImportForm。"), varTableName)
         End If
     Next
+    If Not EI_ColumnExists(objConnection, strMAP_TABLE_NAME, "KeyColumn") Then
+        Err.Raise vbObjectError + 2141, "ExcelImport.Setup", EI_Text("The import forms are out of date. Run CreateExcelImportForm again.", "导入窗体版本过旧，请重新运行 CreateExcelImportForm。")
+    End If
 End Sub
 
 Public Sub EI_DropStage(ByVal objConnection As Object)
@@ -225,11 +243,11 @@ Public Sub CreateExcelImportForm(Optional ByVal blnSilent As Boolean = False)
     Dim objAccessObject As Access.AccessObject
     Dim strFormName As String
     EI_InitializeColors
-    EI_Install
     EI_RequireClosed strIMPORT_FORM_NAME
     EI_RequireClosed strIMPORT_MAP_FORM_NAME
     EI_RequireClosed "frmExcelImportErrors"
     EI_RequireClosed "frmExcelImportHistory"
+    EI_Install
     EI_CreateMapForm
     EI_CreateLogForm "frmExcelImportErrors", "tblEI_Errors", "ExcelRow,ErrorID"
     EI_CreateLogForm "frmExcelImportHistory", "tblEI_Batches", "BatchID DESC"
@@ -239,7 +257,7 @@ Public Sub CreateExcelImportForm(Optional ByVal blnSilent As Boolean = False)
     DoCmd.SelectObject acForm, strFormName, False
     DoCmd.RunCommand acCmdFormHdrFtr
     frmImport.Width = 13546
-    frmImport.Section(lngFORM_SECTION_HEADER).Height = 3514
+    frmImport.Section(lngFORM_SECTION_HEADER).Height = 4040
     frmImport.Section(acDetail).Height = 3565
     frmImport.Section(lngFORM_SECTION_FOOTER).Height = 1870
     EI_StyleForm frmImport
@@ -278,19 +296,29 @@ Public Sub CreateExcelImportForm(Optional ByVal blnSilent As Boolean = False)
     ctlControl.Locked = True
     ctlControl.BackColor = mlngFormBackColor
     EI_Button strFormName, "cmdBrowse", "=EI_Browse()", 10760, 1965, 2700, 386, False, lngFORM_SECTION_HEADER
-    EI_Label strFormName, "lblHeader", 60, 2530, 1100, 386, lngFORM_SECTION_HEADER
-    Set ctlControl = EI_Control(strFormName, acTextBox, "txtHeaderRow", 1360, 2460, 950, 386, lngFORM_SECTION_HEADER)
+    EI_Label strFormName, "lblDetail", 60, 2530, 1300, 386, lngFORM_SECTION_HEADER
+    Set ctlControl = EI_Control(strFormName, acComboBox, "cboDetailTable", 1360, 2460, 5450, 386, lngFORM_SECTION_HEADER)
+    ctlControl.RowSourceType = "Value List"
+    ctlControl.LimitToList = True
+    ctlControl.AfterUpdate = "=EI_Map()"
+    EI_Label strFormName, "lblLink", 7610, 2530, 1100, 386, lngFORM_SECTION_HEADER
+    Set ctlControl = EI_Control(strFormName, acComboBox, "cboLinkField", 8810, 2460, 4650, 386, lngFORM_SECTION_HEADER)
+    ctlControl.RowSourceType = "Value List"
+    ctlControl.LimitToList = True
+    ctlControl.AfterUpdate = "=EI_Map()"
+    EI_Label strFormName, "lblHeader", 60, 3055, 1100, 386, lngFORM_SECTION_HEADER
+    Set ctlControl = EI_Control(strFormName, acTextBox, "txtHeaderRow", 1360, 2985, 950, 386, lngFORM_SECTION_HEADER)
     ctlControl.DefaultValue = "1"
     ctlControl.TextAlign = 2
     ctlControl.AfterUpdate = "=EI_Map()"
-    EI_Label strFormName, "lblHeaderHelp", 2660, 2530, 10800, 386, lngFORM_SECTION_HEADER
+    EI_Label strFormName, "lblHeaderHelp", 2660, 3055, 10800, 386, lngFORM_SECTION_HEADER
     frmImport!lblHeaderHelp.ForeColor = mlngMutedTextColor
     frmImport!lblHeaderHelp.FontSize = 9
-    EI_Label strFormName, "lblMap", 60, 3000, 2200, 400, lngFORM_SECTION_HEADER
+    EI_Label strFormName, "lblMap", 60, 3525, 2200, 400, lngFORM_SECTION_HEADER
     frmImport!lblMap.FontSize = 11
     frmImport!lblMap.FontBold = True
     frmImport!lblMap.ForeColor = mlngHeadingColor
-    EI_Label strFormName, "lblMapHelp", 2560, 3020, 10900, 330, lngFORM_SECTION_HEADER
+    EI_Label strFormName, "lblMapHelp", 2560, 3545, 10900, 330, lngFORM_SECTION_HEADER
     frmImport!lblMapHelp.ForeColor = mlngMutedTextColor
     frmImport!lblMapHelp.FontSize = 9
     Set ctlControl = EI_Control(strFormName, acSubform, "sfrDetail", 60, 0, 13430, 3565, acDetail)
@@ -309,9 +337,10 @@ Public Sub CreateExcelImportForm(Optional ByVal blnSilent As Boolean = False)
     EI_Button strFormName, "cmdErrors", "=EI_Errors()", 60, 1225, 1700, 500, False, lngFORM_SECTION_FOOTER
     EI_Button strFormName, "cmdHistory", "=EI_History()", 2000, 1225, 1700, 500, False, lngFORM_SECTION_FOOTER
     EI_Button strFormName, "cmdLanguage", "=EI_ToggleLanguage()", 3940, 1225, 1500, 500, False, lngFORM_SECTION_FOOTER
+    EI_Button strFormName, "cmdTemplate", "=EI_Template()", 5680, 1225, 2000, 500, False, lngFORM_SECTION_FOOTER
     EI_Button strFormName, "cmdCancel", "=EI_Close()", 9340, 1225, 1700, 500, False, lngFORM_SECTION_FOOTER
     EI_Button strFormName, "cmdOK", "=EI_Run()", 11240, 1225, 2220, 500, True, lngFORM_SECTION_FOOTER
-    Set ctlControl = EI_Control(strFormName, acTextBox, "txtBatchID", 5960, 1225, 800, 400, lngFORM_SECTION_FOOTER)
+    Set ctlControl = EI_Control(strFormName, acTextBox, "txtBatchID", 7900, 1225, 800, 400, lngFORM_SECTION_FOOTER)
     ctlControl.Visible = False
     EI_ResetModule frmImport
     EI_AddLine frmImport, "Option Compare Database"
@@ -508,11 +537,11 @@ Private Sub EI_CreateMapForm()
     ctlControl.ControlSource = "AccessField"
     ctlControl.RowSourceType = "Value List"
     ctlControl.LimitToList = True
-    ' Field name is stored; the second list column shows its caption.
-    ctlControl.ColumnCount = 2
+    ' The stored value carries an M|/D| side prefix in master-detail mode; the second column shows it readably.
+    ctlControl.ColumnCount = 3
     ctlControl.BoundColumn = 1
-    ctlControl.ColumnWidths = "2268;2268"
-    ctlControl.ListWidth = 4536
+    ctlControl.ColumnWidths = "0;2835;2268"
+    ctlControl.ListWidth = 5103
     ctlControl.BeforeUpdate = "[Event Procedure]"
     ctlControl.AfterUpdate = "[Event Procedure]"
     ctlControl.ColumnWidth = 3800
@@ -521,6 +550,10 @@ Private Sub EI_CreateMapForm()
     ctlControl.ControlSource = "SkipColumn"
     ctlControl.ColumnWidth = 1000
     EI_FieldLabel strFormName, ctlControl.Name, "lblSkipColumn", EI_Caption("lblSkipColumn")
+    Set ctlControl = EI_Control(strFormName, acCheckBox, "chkKey", 10000, 100, 400, 300)
+    ctlControl.ControlSource = "KeyColumn"
+    ctlControl.ColumnWidth = 1100
+    EI_FieldLabel strFormName, ctlControl.Name, "lblKeyColumn", EI_Caption("lblKeyColumn")
     EI_ResetModule frmImport
     EI_AddLine frmImport, "Option Compare Database"
     EI_AddLine frmImport, "Option Explicit"
@@ -534,7 +567,14 @@ Private Sub EI_CreateMapForm()
     EI_AddLine frmImport, "    End If"
     EI_AddLine frmImport, "End Sub"
     EI_AddLine frmImport, "Private Sub cboAccFld_AfterUpdate()"
-    EI_AddLine frmImport, "    Me!chkSkip = IsNull(Me!cboAccFld)"
+    EI_AddLine frmImport, "    EI_MapFieldChanged Me"
+    EI_AddLine frmImport, "End Sub"
+    EI_AddLine frmImport, "Private Sub chkKey_BeforeUpdate(intCancel As Integer)"
+    EI_AddLine frmImport, "    If Me!chkKey And Left$(Nz(Me!cboAccFld, """"), 2) <> ""M|"" Then"
+    EI_AddLine frmImport, "        intCancel = True"
+    EI_AddLine frmImport, "        Me!chkKey.Undo"
+    EI_AddLine frmImport, "        MsgBox EI_Text(""Only master columns can be document keys."", ""只有主表列可以设为单据键。""), vbExclamation"
+    EI_AddLine frmImport, "    End If"
     EI_AddLine frmImport, "End Sub"
     EI_SaveForm strFormName, strIMPORT_MAP_FORM_NAME
 End Sub
